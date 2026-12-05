@@ -1,4 +1,4 @@
-# sd_service
+# neu_service
 
 An internal image generation service for a kids' dictionary app. The app's backend submits prompts over HTTP; the service generates sticker-style illustrations (one subject, pure white background, 1024×1024 WebP) on GPUs of Northeastern's Explorer HPC cluster, and serves the results. It runs two image models: Qwen-Image-2.1 (the default) and SDXL (with optional LoRA styles).
 
@@ -39,7 +39,7 @@ Requires Python 3.11+, and SSH access to Explorer with a key that works without 
 ```bash
 uv venv --python 3.12 .venv && uv pip install --python .venv -e '.[dev]'
 cp config.example.toml config.toml      # set user, env ("dev" or "prod"), listen address
-.venv/bin/python -m gateway deploy      # copy cluster/ to ~/sd_service/<env>/, pin the container
+.venv/bin/python -m gateway deploy      # copy cluster/ to ~/neu_service/<env>/, pin the container
 .venv/bin/python -m gateway serve       # then open http://127.0.0.1:8080/
 .venv/bin/python -m pytest              # unit tests, no cluster needed
 ```
@@ -51,10 +51,11 @@ Run `deploy` again whenever `cluster/` changes. Each environment (`dev`, `prod`)
 | Path | What it is |
 |---|---|
 | `gateway/` | the HTTP service: API, SQLite queue, batcher, poller, test page |
-| `cluster/` | runs on Explorer: `sd_job.sh` (Slurm job), `generate.py` (the worker: Qwen-Image-2.1 or SDXL), `postprocess.py` (white background, pattern and cut-off checks) |
+| `cluster/` | runs on Explorer: `neu_job.sh` (Slurm job), `generate.py` (the worker: Qwen-Image-2.1 or SDXL), `postprocess.py` (white background, pattern and cut-off checks) |
 | `tests/` | unit tests with a fake cluster |
+| `skills/neu-image-gen/` | an agent skill for calling this service, always on Qwen-Image-2.1: `SKILL.md` plus `neugen.py`, a client with no dependencies (submit, wait, download). Link it into `~/.claude/skills/` to use it from other projects |
 | `DESIGN.md` | the design |
 
-On the cluster, `~/sd_service/` holds the pinned PyTorch container, the model cache (Qwen-Image-2.1 about 33 GB, SDXL about 7 GB), and one folder per environment.
+On the cluster, `~/neu_service/` holds the pinned PyTorch container, the model cache (Qwen-Image-2.1 about 33 GB, SDXL about 7 GB), and one folder per environment.
 
 Qwen-Image-2.1 is under the Qwen Research License: research and evaluation only, no commercial use without a separate license.

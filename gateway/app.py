@@ -45,7 +45,7 @@ def create_app(service: Service, run_loops: bool = True) -> FastAPI:
             task.cancel()
         service.db.close()
 
-    app = FastAPI(title="sd_service gateway", lifespan=lifespan)
+    app = FastAPI(title="neu_service gateway", lifespan=lifespan)
     c.results_dir.mkdir(parents=True, exist_ok=True)
 
     @app.post("/api/images/gen", status_code=202)

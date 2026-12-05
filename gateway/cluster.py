@@ -93,9 +93,9 @@ def parse_progress(text: str) -> list[dict]:
     return records
 
 
-_SPLIT = "---sdg-progress---"
-_CLAIMED = "---sdg-claimed---"
-_FINISHED = "---sdg-finished---"
+_SPLIT = "---neu-progress---"
+_CLAIMED = "---neu-claimed---"
+_FINISHED = "---neu-finished---"
 
 
 class SlurmBackend:
@@ -150,7 +150,7 @@ class SlurmBackend:
             f"cd {self._path()} && sbatch --parsable --job-name={name} --dependency=singleton"
             f" --gres={shlex.quote(engine.gres)} --mem={shlex.quote(engine.mem)}"
             f" --time={time_limit_minutes(n_images, self.c.job_minutes)}"
-            f" --export=ALL,SDG_IDLE_S={int(self.c.idle_s)} sd_job.sh {name}"
+            f" --export=ALL,NEU_IDLE_S={int(self.c.idle_s)} neu_job.sh {name}"
         )
         job_id = out.strip().split(";")[0]
         if not job_id.isdigit():

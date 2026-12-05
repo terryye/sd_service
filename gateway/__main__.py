@@ -16,7 +16,7 @@ from pathlib import Path
 from .cluster import ClusterError, SlurmBackend
 from .config import ENGINES, Config, download_url, load
 
-CLUSTER_FILES = ["sd_job.sh", "generate.py", "postprocess.py"]
+CLUSTER_FILES = ["neu_job.sh", "generate.py", "postprocess.py"]
 SHARED_SIF = "/shared/container_repository/explorer/pytorch/pytorch_training.sif"
 def token_counter(config: Config):
     """count(engine, text): prompt length in each engine's own tokenizer (Engine.tokenizer)."""

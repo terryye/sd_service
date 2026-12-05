@@ -1,10 +1,10 @@
 #!/bin/bash
 # Slurm job for one gateway batch (DESIGN.md 6). The gateway submits it from the
-# environment's directory, ~/sd_service/<env>/:
+# environment's directory, ~/neu_service/<env>/:
 #   sbatch --job-name=<batch_id> --dependency=singleton --time=... \
-#          --export=ALL,SDG_IDLE_S=<seconds> sd_job.sh <batch_id>
+#          --export=ALL,NEU_IDLE_S=<seconds> neu_job.sh <batch_id>
 # Reads batches/<batch_id>/batch.json, writes out/<batch_id>/. Afterwards the worker
-# stays warm for SDG_IDLE_S seconds in case the gateway hands it another batch.
+# stays warm for NEU_IDLE_S seconds in case the gateway hands it another batch.
 
 #SBATCH --partition=gpu
 #SBATCH --nodes=1
@@ -17,8 +17,8 @@
 
 set -euo pipefail
 BATCH=$1
-ENV_DIR=$SLURM_SUBMIT_DIR            # ~/sd_service/<env>
-ROOT=$(dirname "$ENV_DIR")           # ~/sd_service: shared container and model
+ENV_DIR=$SLURM_SUBMIT_DIR            # ~/neu_service/<env>
+ROOT=$(dirname "$ENV_DIR")           # ~/neu_service: shared container and model
 SIF=$ROOT/pytorch.sif
 TMP=/tmp/$USER-$SLURM_JOB_ID
 trap 'rm -rf "$TMP"' EXIT
@@ -32,7 +32,7 @@ if [ -n "$FIRST" ] && [ "$FIRST" != "$SLURM_JOB_ID" ]; then
     exit 0
 fi
 
-# Model weights (a few big files) live in ~/sd_service/hf_cache. diffusers is about
+# Model weights (a few big files) live in ~/neu_service/hf_cache. diffusers is about
 # 1,000 small files, which shared storage writes very slowly, so it is installed on
 # the node's local disk in every job. --no-deps keeps the container's own torch,
 # transformers and huggingface_hub; requests, and peft for LoRA styles, are what the container lacks.
@@ -57,5 +57,5 @@ JOB_END=$(date -d "$(squeue -h -j "$SLURM_JOB_ID" -o %e)" +%s 2>/dev/null || ech
 
 stamp "packages installed, starting generate.py"
 run python "$ENV_DIR/generate.py" --env "$ENV_DIR" --batch-id "$BATCH" --loras "$ROOT/loras" \
-    --job-id "$SLURM_JOB_ID" --job-end "$JOB_END" --idle-s "${SDG_IDLE_S:-0}"
+    --job-id "$SLURM_JOB_ID" --job-end "$JOB_END" --idle-s "${NEU_IDLE_S:-0}"
 stamp "finished $(date)"

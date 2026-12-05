@@ -40,13 +40,13 @@ def test_time_limit():
 
 @pytest.mark.parametrize("env", ["dev", "prod"])
 def test_commands_stay_inside_the_environment(env):
-    config = Config(user="ye.te", env=env, remote_dir="~/sd_service")
+    config = Config(user="ye.te", env=env, remote_dir="~/neu_service")
     backend, calls = recording(config)
     batch_id = f"{config.batch_prefix}000007"
     run(backend.upload_batch(batch_id, {"batch_id": batch_id, "tasks": []}))
     assert run(backend.submit(batch_id, 8, ENGINES["sdxl"])) == "4242"
     run(backend.poll(batch_id))
-    run(backend.fetch(batch_id, Path("/tmp/sdg-test-fetch")))
+    run(backend.fetch(batch_id, Path("/tmp/neu-test-fetch")))
     run(backend.cleanup(batch_id, []))
     run(backend.warm_workers())
     run(backend.hand_off("4242", batch_id))
@@ -54,13 +54,13 @@ def test_commands_stay_inside_the_environment(env):
     other = "prod" if env == "dev" else "dev"
     for args in calls:
         joined = " ".join(args)
-        assert f"sd_service/{env}" in joined or f"sdg-{env}-" in joined  # its folder or its job names
-        assert f"sd_service/{other}" not in joined and f"sdg-{other}-" not in joined
-    assert config.batch_prefix == f"sdg-{env}-"
+        assert f"neu_service/{env}" in joined or f"neu-{env}-" in joined  # its folder or its job names
+        assert f"neu_service/{other}" not in joined and f"neu-{other}-" not in joined
+    assert config.batch_prefix == f"neu-{env}-"
     submit = calls[1][-1]
-    assert f"--job-name=sdg-{env}-000007" in submit and "--dependency=singleton" in submit
-    assert submit.startswith(f"cd sd_service/{env} && sbatch")
-    assert "--export=ALL,SDG_IDLE_S=300" in submit and "--time=92 " in submit
+    assert f"--job-name=neu-{env}-000007" in submit and "--dependency=singleton" in submit
+    assert submit.startswith(f"cd neu_service/{env} && sbatch")
+    assert "--export=ALL,NEU_IDLE_S=300" in submit and "--time=92 " in submit
     assert "--gres=gpu:1 --mem=32G" in submit
 
 
@@ -79,8 +79,8 @@ def test_config_file(tmp_path):
 
 def test_cleanup_cancels_duplicates_by_id_never_by_name():
     backend, calls = recording(Config(user="ye.te", env="dev"))
-    run(backend.cleanup("sdg-dev-000001", ["555", "556"]))
+    run(backend.cleanup("neu-dev-000001", ["555", "556"]))
     scancel = calls[0][-1]
     assert scancel.startswith("scancel 555 556") and "-n" not in scancel
-    run(backend.cleanup("sdg-dev-000002", []))
+    run(backend.cleanup("neu-dev-000002", []))
     assert not any("scancel" in c[-1] for c in calls[1:])

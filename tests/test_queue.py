@@ -23,7 +23,7 @@ def test_small_batch_waits_for_the_time_limit(service, backend, clock):
     batch = run(service.batcher_tick())
     assert batch.state == "submitted" and batch.tasks == ["a"]
     assert backend.submits == [batch.batch_id]
-    assert batch.batch_id == "sdg-test-000001"
+    assert batch.batch_id == f"neu-test-{service.db.instance}-000001"
 
 
 def test_full_batch_goes_at_once_and_tasks_are_never_split(service, backend):
@@ -46,7 +46,7 @@ def test_one_batch_in_flight_at_a_time(service, backend, clock):
     backend.set_state(first.batch_id, "COMPLETED")
     run(service.poller_tick())
     second = run(service.batcher_tick())
-    assert second.tasks == ["b"] and second.batch_id == "sdg-test-000002"
+    assert second.tasks == ["b"] and second.batch_id == f"neu-test-{service.db.instance}-000002"
 
 
 def test_batch_payload_matches_the_job_contract(service, backend):
@@ -239,6 +239,52 @@ def test_restart_resumes_the_in_flight_batch(service, config, backend, clock):
     run(restarted.poller_tick())
     assert {restarted.db.get_task(t).result for t in "ab"} == {"success"}
     assert backend.submits == [batch.batch_id]
+
+
+def test_fresh_database_never_reuses_an_old_batch_name(service, config, backend, clock, tmp_path):
+    """A new data/ (new machine, fresh clone) must not mistake the old gateway's jobs for its own."""
+    import dataclasses
+
+    from conftest import word_tokens
+
+    tune(service, max_wait_s=0)
+    add(service, "a")
+    old = run(service.batcher_tick())
+    backend.finish_task(old.batch_id, "a")
+    backend.set_state(old.batch_id, "COMPLETED")
+    run(service.poller_tick())
+    service.db.close()
+
+    fresh = Service(dataclasses.replace(config, data_dir=tmp_path / "fresh"), backend, word_tokens, clock)
+    tune(fresh, max_wait_s=0)
+    add(fresh, "b")
+    new = run(fresh.batcher_tick())
+    assert new.batch_id != old.batch_id
+    run(fresh.poller_tick())  # the old COMPLETED job must not end the new batch
+    assert fresh.db.get_task("b").result == "running"
+    backend.finish_task(new.batch_id, "b")
+    backend.set_state(new.batch_id, "COMPLETED")
+    run(fresh.poller_tick())
+    assert fresh.db.get_task("b").result == "success"
+
+
+def test_batch_names_keep_their_database_id_across_restarts(service, config, backend, clock):
+    from conftest import word_tokens
+
+    tune(service, max_wait_s=0)
+    add(service, "a")
+    first = run(service.batcher_tick())
+    backend.finish_task(first.batch_id, "a")
+    backend.set_state(first.batch_id, "COMPLETED")
+    run(service.poller_tick())
+    service.db.close()
+
+    restarted = Service(config, backend, word_tokens, clock)
+    tune(restarted, max_wait_s=0)
+    add(restarted, "b")
+    second = run(restarted.batcher_tick())
+    assert first.batch_id.endswith("-000001") and second.batch_id.endswith("-000002")
+    assert first.batch_id.removesuffix("000001") == second.batch_id.removesuffix("000002")
 
 
 def test_job_that_lost_its_name_is_still_found_by_id(service, backend):

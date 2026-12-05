@@ -60,7 +60,7 @@ def now() -> str:
 
 
 def stamp(msg: str) -> None:
-    """A wall-clock line like sd_job.sh's, so the job log shows where the time goes."""
+    """A wall-clock line like neu_job.sh's, so the job log shows where the time goes."""
     print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
@@ -298,7 +298,7 @@ class Worker:
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--env", type=Path, required=True, help="the environment directory, ~/sd_service/<env>")
+    p.add_argument("--env", type=Path, required=True, help="the environment directory, ~/neu_service/<env>")
     p.add_argument("--batch-id", required=True, help="the batch this job was submitted for")
     p.add_argument("--loras", type=Path, required=True, help="directory holding the styles' LoRA files")
     p.add_argument("--job-id", default="local")

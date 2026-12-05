@@ -149,4 +149,4 @@ def test_health(client, service, backend, clock):
 
 def test_test_page_is_served(client):
     res = client.get("/")
-    assert res.status_code == 200 and "sd_service test page" in res.text
+    assert res.status_code == 200 and "neu_service test page" in res.text

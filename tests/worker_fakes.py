@@ -125,9 +125,9 @@ def run_job(generate, tmp_path, monkeypatch, batch_id, *extra):
 
 def run_batch(generate, tmp_path, monkeypatch, tasks, styles=None):
     env = tmp_path / "env"
-    write_batch(env, "sdg-test-000001", tasks, styles)
-    run_job(generate, tmp_path, monkeypatch, "sdg-test-000001")
-    return env / "out" / "sdg-test-000001", progress_of(env, "sdg-test-000001")
+    write_batch(env, "neu-test-000001", tasks, styles)
+    run_job(generate, tmp_path, monkeypatch, "neu-test-000001")
+    return env / "out" / "neu-test-000001", progress_of(env, "neu-test-000001")
 
 
 TASK = {"taskid": "apple", "version": 2, "prompt": "a red apple", "negative_prompt": "scary", "count": 2,

@@ -8,9 +8,9 @@ data_dir = "./data"           # SQLite file and result images; back this up
 user = "your.username"
 login_host = "login.explorer.northeastern.edu"
 xfer_host = "xfer.discovery.neu.edu"
-ssh_key = ""                  # e.g. "~/.ssh/sd_gateway"; empty uses ssh's default key
-remote_dir = "~/sd_service"   # shared container and model live here
-env = "dev"                   # "prod" on the server: ~/sd_service/<env>/ and sdg-<env>- job names
+ssh_key = ""                  # e.g. "~/.ssh/id_ed25519"; empty uses ssh's default key
+remote_dir = "~/neu_service"   # shared container and model live here
+env = "dev"                   # "prod" on the server: ~/neu_service/<env>/ and neu-<env>- job names
 
 [queue]
 max_batch_images = 200
@@ -36,7 +36,7 @@ default_engine = "qwen21"     # qwen21 (Qwen-Image-2.1, H200) or sdxl; a task ca
 civitai_token = ""            # Civitai API key; only `deploy` uses it, to download Civitai LoRAs
 
 # LoRA styles. A task picks one with "style": "<name>". `deploy` downloads each file
-# once into ~/sd_service/loras/ and checks its SHA-256 (Civitai's model page and
+# once into ~/neu_service/loras/ and checks its SHA-256 (Civitai's model page and
 # Hugging Face's file page both show it). Example:
 #
 # [[styles]]

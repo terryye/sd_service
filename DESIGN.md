@@ -24,7 +24,7 @@ dictionary app backend ──HTTP──> Gateway (one process, always-on server,
                                               └─ Poller      every 30 s: job state + progress (heartbeat)
                                                         │  outbound SSH / rsync only
                                                         ▼
-                                              Explorer: sd_job.sh -> generate.py
+                                              Explorer: neu_job.sh -> generate.py
                                               (batch.json in; images + progress.jsonl out)
 ```
 
@@ -210,10 +210,10 @@ How a batch is filled:
 
 ### 6.1 The contract with the job
 
-Paths below are relative to the environment's directory on the cluster, `~/sd_service/<env>/` (see 6.4). The gateway uploads `batches/<batch_id>/batch.json`:
+Paths below are relative to the environment's directory on the cluster, `~/neu_service/<env>/` (see 6.4). The gateway uploads `batches/<batch_id>/batch.json`:
 
 ```json
-{"batch_id": "sdg-prod-000123",
+{"batch_id": "neu-prod-3fa9c2-000123",
  "styles": {"icon3d": {"lora": "icon3d-4623a4b46c63.safetensors", "scale": 1.0,
                        "embeddings": "icon3d-8707994599a5.emb.safetensors", "tokens": ["<s0>", "<s1>"]}},
  "tasks": [
@@ -232,11 +232,11 @@ The job writes `out/<batch_id>/<taskid>/v<version>/<prefix>_<n>.webp`. After eac
 
 ### 6.2 Submitting
 
-- **Slurm settings:** `sbatch --job-name=<batch_id> --dependency=singleton --export=ALL,SDG_IDLE_S=<idle_s>`, on the `gpu` partition with 1 GPU. The time limit is `job_minutes` (90) plus 15 seconds per image, capped at 8 hours. Start-up alone has taken from under 2 to over 11 minutes depending on the node, one job with a 10-minute base timed out before generating anything, and a warm job (6.5) may serve further batches. Fair share is charged for time used, not for the limit.
+- **Slurm settings:** `sbatch --job-name=<batch_id> --dependency=singleton --export=ALL,NEU_IDLE_S=<idle_s>`, on the `gpu` partition with 1 GPU. The time limit is `job_minutes` (90) plus 15 seconds per image, capped at 8 hours. Start-up alone has taken from under 2 to over 11 minutes depending on the node, one job with a 10-minute base timed out before generating anything, and a warm job (6.5) may serve further batches. Fair share is charged for time used, not for the limit.
 - **Failed submissions:** `sbatch` can report a failure ("Unexpected message received") and still create the job, sometimes minutes later. So the gateway never resubmits blindly:
   - every submission of a batch reuses the same job name;
   - `--dependency=singleton` stops two copies from running at once;
-  - `sd_job.sh` exits immediately unless it is the lowest job ID with that name.
+  - `neu_job.sh` exits immediately unless it is the lowest job ID with that name.
 
   After a failed `sbatch`, the gateway looks up the batch's job name with `sacct` for up to 5 minutes, and only then submits again.
 
@@ -278,15 +278,16 @@ Start-up (container, packages, loading SDXL) costs from under a minute to severa
 ### 6.4 Cluster-side environment
 
 ```
-~/sd_service/
+~/neu_service/
   pytorch.sif        pinned copy of RC's PyTorch container (shared by all environments)
   hf_cache/          model weights: SDXL about 7 GB, Qwen-Image-2.1 about 33 GB (shared)
   loras/             LoRA style files, named <style>-<first 12 hex of sha256> (shared)
   dev/  prod/        one directory per environment: cluster code, batches/, out/, logs/
 ```
 
-- **One directory per environment.** The dev gateway (on the Mac) and the prod gateway (on the server) must not see each other's batches: they would overwrite each other's files, and the "lowest job ID with this name wins" rule would mix their jobs. So each environment has its own directory and its own batch and job-name prefix (`sdg-dev-…`, `sdg-prod-…`), set by `env` in the config. Each also has its own copy of the cluster code, so testing new code in dev never touches prod.
-- **A pinned container.** RC can replace `/shared/container_repository/explorer/pytorch/pytorch_training.sif` at any time (it last changed on Oct 20, 2026), and a new torch or transformers inside it could break the pinned `diffusers`. The service runs from its own copy, `~/sd_service/pytorch.sif` (4.3 GB, one file, so shared storage handles it well). It is refreshed only on purpose, after testing in dev.
+- **One directory per environment.** The dev gateway (on the Mac) and the prod gateway (on the server) must not see each other's batches: they would overwrite each other's files, and the "lowest job ID with this name wins" rule would mix their jobs. So each environment has its own directory and its own batch and job-name prefix (`neu-dev-…`, `neu-prod-…`), set by `env` in the config. Each also has its own copy of the cluster code, so testing new code in dev never touches prod.
+- **Batch IDs never repeat.** A batch ID is `neu-<env>-<database id>-<sequence>`, for example `neu-prod-3fa9c2-000123`. The database ID is 6 random hex digits made once when the gateway's SQLite file is created. Batch IDs are Slurm job names and folder names on the cluster, so a gateway that starts with a fresh `data/` (a new machine, a lost database) must not reuse the old one's names: sacct would show it the old jobs under its own batch's name, the "lowest job ID wins" rule would pick an old job as the worker, and the gateway would cancel its real job as a duplicate.
+- **A pinned container.** RC can replace `/shared/container_repository/explorer/pytorch/pytorch_training.sif` at any time (it last changed on Oct 20, 2026), and a new torch or transformers inside it could break the pinned `diffusers`. The service runs from its own copy, `~/neu_service/pytorch.sif` (4.3 GB, one file, so shared storage handles it well). It is refreshed only on purpose, after testing in dev.
 - **Python packages:** `diffusers==0.42.1`, `peft==0.21.2` (for LoRAs) and their few missing dependencies are installed into node-local `/tmp` in each job.
 - **Disk:** the shared files take about 43 GB of the 75 GB home quota. Batch output is temporary and is removed after the gateway pulls it.
 
@@ -332,7 +333,7 @@ embedding_tokens = ["<s0>", "<s1>"]
 hint = "one simple subject"                           # optional: how to prompt it, shown by GET /api/styles
 ```
 
-- **Download:** `deploy` fetches each file on the transfer node into `~/sd_service/loras/`, checks its SHA-256, and skips files already there. Civitai downloads use `[downloads] civitai_token`, sent over ssh's stdin so it never appears on a command line on the cluster.
+- **Download:** `deploy` fetches each file on the transfer node into `~/neu_service/loras/`, checks its SHA-256, and skips files already there. Civitai downloads use `[downloads] civitai_token`, sent over ssh's stdin so it never appears on a command line on the cluster.
 - **Trigger words** are added in front of the prompt, unless the prompt already contains them (case-insensitive), so a client can place them itself; some LoRA creators recommend putting them at the end. They are part of the prompt the model reads, so the 77-token limit counts them. The gateway's tokenizer knows each style's embedding tokens, so `<s0>` counts as one token, as it does in the job.
 - **In the job:** only the styles the batch uses are loaded, once, after the model; each task then switches the active LoRA (or turns LoRAs off for a plain task). Embeddings must be in the diffusers SDXL format: one safetensors file with `clip_l` and `clip_g` tensors.
 - **Removing a style** from the config fails its still-queued tasks with `style '<name>' is no longer configured`.
@@ -355,8 +356,8 @@ One file, `config.toml`, so the same code runs on a laptop and on the server:
 ```toml
 [server]    listen = "127.0.0.1:8080"   data_dir = "./data"
 [cluster]   user = "ye.te"   login_host = "login.explorer.northeastern.edu"
-            xfer_host = "xfer.discovery.neu.edu"   ssh_key = "~/.ssh/sd_gateway"   remote_dir = "~/sd_service"
-            env = "dev"   # "prod" on the server; picks ~/sd_service/<env>/ and the sdg-<env>- prefix
+            xfer_host = "xfer.discovery.neu.edu"   ssh_key = "~/.ssh/ye.te-20261106T222717Z"   remote_dir = "~/neu_service"
+            env = "dev"   # "prod" on the server; picks ~/neu_service/<env>/ and the neu-<env>- prefix
 [queue]     max_batch_images = 200   max_wait_s = 60   max_attempts = 3
             idle_s = 300   handoff_timeout_s = 90   job_minutes = 90
 [poll]      interval_s = 30   unreachable_after_s = 300
@@ -376,7 +377,7 @@ gateway/
   cluster.py    ClusterBackend interface and SlurmBackend (SSH, rsync)
   config.py     config.toml
   __main__.py   `serve` and `deploy` commands
-cluster/        sd_job.sh, generate.py, postprocess.py (deployed to ~/sd_service/<env>/)
+cluster/        neu_job.sh, generate.py, postprocess.py (deployed to ~/neu_service/<env>/)
 tests/          FakeBackend (fake_cluster.py) and the unit tests
 ```
 

@@ -1,5 +1,5 @@
 [project]
-name = "sd-service-gateway"
+name = "neu-service-gateway"
 version = "0.1.0"
 description = "HTTP gateway that runs SDXL illustration batches on Northeastern's Explorer HPC"
 requires-python = ">=3.11"
@@ -11,7 +11,19 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "httpx>=0.27"]
+# numpy and scipy: the tests run cluster/postprocess.py, which needs them (the container has them on Explorer).
+dev = ["pytest>=8", "httpx>=0.27", "numpy>=1.26", "scipy>=1.11"]
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+# Only the gateway is a Python package; cluster/ holds scripts deploy copies to Explorer.
+[tool.setuptools]
+packages = ["gateway"]
+
+[tool.setuptools.package-data]
+gateway = ["static/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

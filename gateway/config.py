@@ -101,7 +101,7 @@ class Config:
     login_host: str = "login.explorer.northeastern.edu"
     xfer_host: str = "xfer.discovery.neu.edu"
     ssh_key: str = ""  # empty: ssh's own default key
-    remote_dir: str = "sd_service"  # relative to the cluster home directory
+    remote_dir: str = "neu_service"  # relative to the cluster home directory
     env: str = "dev"
     # [queue]
     max_batch_images: int = 200
@@ -145,8 +145,8 @@ class Config:
 
     @property
     def batch_prefix(self) -> str:
-        """Batch IDs, which are also Slurm job names: sdg-<env>-000001."""
-        return f"sdg-{self.env}-"
+        """Start of batch IDs, which are also Slurm job names: neu-<env>-<database id>-000001."""
+        return f"neu-{self.env}-"
 
     @property
     def db_path(self) -> Path:

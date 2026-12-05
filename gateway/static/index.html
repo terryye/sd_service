@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>sd_service test page</title>
+<title>neu_service test page</title>
 <style>
   :root {
     --bg: #f7f5f0; --card: #fffdf8; --ink: #14213d; --muted: #5b6474; --line: #ddd8cc;
@@ -79,7 +79,7 @@
 </head>
 <body>
 <main>
-  <h1>sd_service test page</h1>
+  <h1>neu_service test page</h1>
   <p class="sub">Submit a prompt, watch the task, preview the images. Tasks run as Slurm GPU batches on Explorer, so expect a few minutes.</p>
 
   <div class="health" id="health"><span class="pill">health: loading…</span></div>
@@ -131,7 +131,7 @@
 </div>
 
 <script>
-const STORE = "sdg.tasks";
+const STORE = "neu.tasks";
 const FINISHED = new Set(["success", "needs_review", "failed", "not_found"]);
 const $ = (id) => document.getElementById(id);
 let tasks = load();            // [{taskid, prompt, submitted}], newest first
@@ -139,7 +139,8 @@ let status = {};               // taskid -> latest API view
 let timer = null;
 
 function load() {
-  try { return JSON.parse(localStorage.getItem(STORE)) || []; } catch { return []; }
+  // "sdg.tasks" is the key from before the neu_ rename; read it until the first save
+  try { return JSON.parse(localStorage.getItem(STORE) ?? localStorage.getItem("sdg.tasks")) || []; } catch { return []; }
 }
 function save() {
   try { localStorage.setItem(STORE, JSON.stringify(tasks)); } catch { /* private mode: list lasts until reload */ }

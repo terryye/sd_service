@@ -7,6 +7,7 @@ place. Times are Unix seconds from the injected clock.
 from __future__ import annotations
 
 import json
+import secrets
 import sqlite3
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -46,6 +47,10 @@ CREATE TABLE IF NOT EXISTS batches (
     finished     REAL,
     handoff_at   REAL,                  -- set while the batch is handed to a warm job, not sbatch'd
     engine       TEXT NOT NULL DEFAULT 'sdxl'
+);
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 """
 
@@ -127,6 +132,11 @@ class Database:
         for column, ddl in (("handoff_at", "handoff_at REAL"), ("engine", "engine TEXT NOT NULL DEFAULT 'sdxl'")):
             if column not in batch_columns:
                 self.conn.execute(f"ALTER TABLE batches ADD COLUMN {ddl}")
+        # A random ID made once per database and put in every batch ID. Batch IDs are Slurm
+        # job names and cluster folder names, so a fresh database (new machine, lost data/)
+        # must not repeat the old one's: it would take the old jobs and folders for its own.
+        self.conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('instance', ?)", (secrets.token_hex(3),))
+        self.instance = self.conn.execute("SELECT value FROM meta WHERE key = 'instance'").fetchone()[0]
 
     def close(self) -> None:
         self.conn.close()
@@ -223,7 +233,7 @@ class Database:
         now = self.clock()
         with self._tx():
             seq = self.conn.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM batches").fetchone()[0]
-            batch_id = f"{prefix}{seq:06d}"
+            batch_id = f"{prefix}{self.instance}-{seq:06d}"
             self.conn.execute(
                 "INSERT INTO batches (batch_id, seq, state, tasks, created, engine)"
                 " VALUES (?, ?, 'submitting', ?, ?, ?)",
