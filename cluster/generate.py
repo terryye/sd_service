@@ -137,51 +137,64 @@ def adapter_name(style: dict) -> str:
     return Path(style["lora"]).stem.replace(".", "_")
 
 
-PREFETCH_THREADS = 4
-PREFETCH_CHUNK = 16 * 2**20
+STAGE_THREADS = 4
+STAGE_SPARE_BYTES = 20 * 10**9  # leave this much of the node's /tmp to other jobs
 
 
-def prefetch(repos: list[str]) -> None:
-    """Read the models' weight files once, front to back, so loading them hits the page cache.
+def stage(repo: str, local: Path) -> Path:
+    """Copy a model from the shared HF cache to the node's local disk, and return the copy.
 
-    safetensors memory-maps the weights. On a node that had not read them before, each
-    page fault became a small NFS read: 7.7 MB/s on d4053 (Dec 2026), so a job spent its
-    whole time limit moving Qwen-Image-2.1 to the GPU, against 121 MB/s for a plain
-    sequential read of the same file. On a node that has them cached this takes seconds.
+    safetensors memory-maps the weights, so they are read by page faults when the model
+    moves to the GPU. From NFS each fault is a small network read: 7.7 MB/s on d4053
+    (Dec 2026), so a job spent its whole time limit moving Qwen-Image-2.1 to the GPU.
+    Reading the files ahead into the page cache was not enough: on a node whose memory
+    was full of other jobs' cache, ours was evicted before it was used. A local copy
+    makes the faults local disk reads, whatever happens to the cache.
     """
+    import shutil
     from concurrent.futures import ThreadPoolExecutor
 
     from huggingface_hub import snapshot_download
 
-    files = [f for repo in repos for f in Path(snapshot_download(repo, local_files_only=True)).rglob("*.safetensors")]
+    snapshot = Path(snapshot_download(repo, local_files_only=True))
+    files = [f for f in snapshot.rglob("*") if f.is_file()]  # is_file follows the cache's symlinks
+    size = sum(f.stat().st_size for f in files)
+    dest = local / repo.replace("/", "--")
+    dest.mkdir(parents=True, exist_ok=True)
+    free = shutil.disk_usage(dest).free
+    if free < size + STAGE_SPARE_BYTES:
+        raise OSError(f"{free / 1e9:.0f} GB free on the local disk, {size / 1e9:.0f} GB needed")
 
-    def read(path: Path) -> int:
-        with open(path, "rb", buffering=0) as fh:
-            n = 0
-            while chunk := fh.read(PREFETCH_CHUNK):
-                n += len(chunk)
-            return n
+    def copy(f: Path) -> None:
+        target = dest / f.relative_to(snapshot)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(f, target)
 
     start = time.monotonic()
-    with ThreadPoolExecutor(PREFETCH_THREADS) as pool:
-        total = sum(pool.map(read, files))
+    with ThreadPoolExecutor(STAGE_THREADS) as pool:
+        list(pool.map(copy, files))
     secs = time.monotonic() - start
-    stamp(f"prefetched {len(files)} weight files, {total / 1e9:.1f} GB in {secs:.0f}s"
-          f" ({total / 1e6 / max(secs, 0.001):.0f} MB/s)")
+    stamp(f"copied {repo} to local disk: {len(files)} files, {size / 1e9:.1f} GB in {secs:.0f}s"
+          f" ({size / 1e6 / max(secs, 0.001):.0f} MB/s)")
+    return dest
 
 
-def load_pipeline(engine: str):
-    try:
-        prefetch([QWEN21] if engine == "qwen21" else [SDXL_VAE, SDXL])
-    except Exception as e:  # only a speed-up: loading still works without it, just slower
-        stamp(f"prefetch skipped: {e!r}")
+def load_pipeline(engine: str, local: Path | None = None):
+    repos = [QWEN21] if engine == "qwen21" else [SDXL_VAE, SDXL]
+    where = {repo: repo for repo in repos}
+    if local is not None:
+        for repo in repos:
+            try:
+                where[repo] = str(stage(repo, local))
+            except Exception as e:  # loading from the shared cache still works, just slowly
+                stamp(f"loading {repo} from the shared cache: {e!r}")
     if engine == "qwen21":
-        pipe = diffusers.QwenImage21Pipeline.from_pretrained(QWEN21, dtype=torch.bfloat16)
+        pipe = diffusers.QwenImage21Pipeline.from_pretrained(where[QWEN21], dtype=torch.bfloat16)
     elif engine == "sdxl":
-        vae = diffusers.AutoencoderKL.from_pretrained(SDXL_VAE, dtype=torch.float16)
+        vae = diffusers.AutoencoderKL.from_pretrained(where[SDXL_VAE], dtype=torch.float16)
         stamp("VAE loaded")
         pipe = diffusers.StableDiffusionXLPipeline.from_pretrained(
-            SDXL, vae=vae, dtype=torch.float16, variant="fp16", use_safetensors=True
+            where[SDXL], vae=vae, dtype=torch.float16, variant="fp16", use_safetensors=True
         )
     else:
         raise ValueError(f"unknown engine {engine!r}")
@@ -341,12 +354,13 @@ def main() -> int:
     p.add_argument("--job-id", default="local")
     p.add_argument("--job-end", type=float, default=0, help="Slurm end time of this job, Unix seconds")
     p.add_argument("--idle-s", type=float, default=0, help="how long to stay warm after a batch; 0 = exit")
+    p.add_argument("--local", type=Path, help="node-local scratch directory to copy the model into")
     args = p.parse_args()
 
     stamp("imports done")
     first = json.loads((args.env / "batches" / args.batch_id / "batch.json").read_text(encoding="utf-8"))
     engine = first.get("engine", "sdxl")
-    worker = Worker(load_pipeline(engine), engine, args.env, args.loras)
+    worker = Worker(load_pipeline(engine, args.local), engine, args.env, args.loras)
     batch_id = args.batch_id
     while batch_id:
         worker.run_batch(batch_id)

@@ -233,7 +233,8 @@ class Service:
             return False
         self._see_warm(workers)
         now = self.clock()
-        need = 15 * images + 600  # generation, plus ten minutes to spare before the job's time limit
+        # generation, plus ten minutes to spare before the job's time limit
+        need = ENGINES[batch.engine].seconds_per_image * images + 600
         fit = [w for w in workers
                if w.state == "RUNNING" and w.engine == batch.engine and w.idle_until - now >= 15
                and w.job_end - now >= need]

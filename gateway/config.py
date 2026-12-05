@@ -21,14 +21,22 @@ class Engine:
     max_prompt_tokens: int  # what its text encoder reads; longer prompts are rejected
     tokenizer: str  # "<hf repo>:<path of tokenizer.json>", for counting prompt tokens
     guidance: str  # "always": negative prompt always used; "optional": only when the task gives one
+    # GPUs it fits on: GPU types (as in gres) or node features. Empty: any GPU. Slurm can't
+    # ask for "an H200 or an 80 GB A100", so the other GPU nodes are excluded at submit time.
+    gpus: tuple[str, ...] = ()
+    # Time to budget per image on the slowest GPU it may get, negative prompt included:
+    # sets the Slurm time limit and whether a warm job has time left for a batch.
+    seconds_per_image: int = 15
 
 
 ENGINES = {
     # SDXL: fits any GPU; its CLIP text encoders read 77 tokens; classic negative prompts.
     "sdxl": Engine("sdxl", "gpu:1", "32G", 77, "openai/clip-vit-large-patch14:tokenizer.json", "always"),
-    # Qwen-Image-2.1: about 40 GB of GPU memory, so H200 (a100 mixes 40 and 80 GB cards).
+    # Qwen-Image-2.1: about 40 GB of GPU memory, so an H200 or an 80 GB A100 (feature a100@80g;
+    # the other a100 node has 40 GB cards). Taking either shortens the queue wait.
     # Meant to be sampled without guidance; a negative prompt turns guidance on (twice the time).
-    "qwen21": Engine("qwen21", "gpu:h200:1", "96G", 512, "Qwen/Qwen-Image-2.1:processor/tokenizer.json", "optional"),
+    "qwen21": Engine("qwen21", "gpu:1", "96G", 512, "Qwen/Qwen-Image-2.1:processor/tokenizer.json", "optional",
+                     gpus=("h200", "a100@80g"), seconds_per_image=40),
 }
 
 
@@ -111,7 +119,7 @@ class Config:
     idle_s: float = 300  # how long a job stays warm after its batch; 0 = exit at once
     handoff_timeout_s: float = 90  # take back a hand-off no worker claimed by then
     warm_wait_s: float = 5  # max_wait_s while a job is warm: no cold start to gather tasks for
-    job_minutes: int = 90  # Slurm time limit: this plus 15 s per image of the first batch
+    job_minutes: int = 90  # Slurm time limit: this plus the engine's seconds_per_image per image of the first batch
     # [poll]
     poll_interval_s: float = 30
     unreachable_after_s: float = 300

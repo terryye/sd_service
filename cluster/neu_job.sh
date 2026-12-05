@@ -32,7 +32,8 @@ if [ -n "$FIRST" ] && [ "$FIRST" != "$SLURM_JOB_ID" ]; then
     exit 0
 fi
 
-# Model weights (a few big files) live in ~/neu_service/hf_cache. diffusers is about
+# Model weights (a few big files) live in ~/neu_service/hf_cache; generate.py copies the
+# model to $TMP/models before loading it (see stage() there). diffusers is about
 # 1,000 small files, which shared storage writes very slowly, so it is installed on
 # the node's local disk in every job. --no-deps keeps the container's own torch,
 # transformers and huggingface_hub; requests, and peft for LoRA styles, are what the container lacks.
@@ -57,5 +58,5 @@ JOB_END=$(date -d "$(squeue -h -j "$SLURM_JOB_ID" -o %e)" +%s 2>/dev/null || ech
 
 stamp "packages installed, starting generate.py"
 run python "$ENV_DIR/generate.py" --env "$ENV_DIR" --batch-id "$BATCH" --loras "$ROOT/loras" \
-    --job-id "$SLURM_JOB_ID" --job-end "$JOB_END" --idle-s "${NEU_IDLE_S:-0}"
+    --job-id "$SLURM_JOB_ID" --job-end "$JOB_END" --idle-s "${NEU_IDLE_S:-0}" --local "$TMP/models"
 stamp "finished $(date)"

@@ -62,14 +62,14 @@ class ClusterBackend(Protocol):
     async def take_back(self, job_id: str) -> bool: ...
 
 
-def time_limit_minutes(n_images: int, base_minutes: int = 90) -> int:
-    """A fixed part plus 15 seconds per image, capped at the gpu partition's 8 hours.
+def time_limit_minutes(n_images: int, base_minutes: int = 90, seconds_per_image: int = 15) -> int:
+    """A fixed part plus the engine's time per image, capped at the gpu partition's 8 hours.
 
     Start-up (container, packages, model) has taken from under 2 to over 11 minutes,
     depending on the node, and a warm job may serve further batches, so the fixed
     part is generous. Fair share is charged for time used, not the limit.
     """
-    return min(480, base_minutes + math.ceil(n_images * 15 / 60))
+    return min(480, base_minutes + math.ceil(n_images * seconds_per_image / 60))
 
 
 def parse_sacct(text: str) -> list[tuple[str, str]]:
@@ -93,6 +93,26 @@ def parse_progress(text: str) -> list[dict]:
     return records
 
 
+def nodes_to_exclude(sinfo: str, gpus: tuple[str, ...]) -> list[str]:
+    """GPU nodes with none of `gpus` among their GPU types or node features.
+
+    `sinfo` is `sinfo -h -N -o '%N|%G|%f'` output, for example
+    "d1028|gpu:a100:4|zen2,prod,ib,a100@80g" or "d1001|gpu:t4:4(S:0-1)|ib,cascadelake,prod".
+    """
+    wanted, bad, good = set(gpus), set(), set()
+    for line in sinfo.splitlines():
+        parts = line.strip().split("|")
+        if len(parts) != 3:
+            continue
+        node, gres, features = parts
+        types = {g.split(":")[1] for g in gres.split(",") if g.startswith("gpu:") and g.count(":") >= 2}
+        (good if (types | set(features.split(","))) & wanted else bad).add(node)
+    if not good:  # a wrong or empty listing must not send the job to a GPU too small for it
+        raise ClusterError(f"no node in the {GPU_PARTITION} partition has any of {sorted(wanted)}")
+    return sorted(bad - good)
+
+
+GPU_PARTITION = "gpu"
 _SPLIT = "---neu-progress---"
 _CLAIMED = "---neu-claimed---"
 _FINISHED = "---neu-finished---"
@@ -146,10 +166,15 @@ class SlurmBackend:
 
     async def submit(self, batch_id: str, n_images: int, engine: Engine) -> str:
         name = shlex.quote(batch_id)
+        exclude = ""
+        if engine.gpus:
+            nodes = await self._login(f"sinfo -h -p {GPU_PARTITION} -N -o '%N|%G|%f'")
+            if skip := nodes_to_exclude(nodes, engine.gpus):
+                exclude = f" --exclude={shlex.quote(','.join(skip))}"
         out = await self._login(
             f"cd {self._path()} && sbatch --parsable --job-name={name} --dependency=singleton"
-            f" --gres={shlex.quote(engine.gres)} --mem={shlex.quote(engine.mem)}"
-            f" --time={time_limit_minutes(n_images, self.c.job_minutes)}"
+            f" --partition={GPU_PARTITION} --gres={shlex.quote(engine.gres)} --mem={shlex.quote(engine.mem)}{exclude}"
+            f" --time={time_limit_minutes(n_images, self.c.job_minutes, engine.seconds_per_image)}"
             f" --export=ALL,NEU_IDLE_S={int(self.c.idle_s)} neu_job.sh {name}"
         )
         job_id = out.strip().split(";")[0]

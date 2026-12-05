@@ -3,6 +3,7 @@
 import json
 import sys
 
+import pytest
 from conftest import run, tune
 from test_queue import first_batch_done_and_warm
 from worker_fakes import TASK, progress_of, run_job, write_batch
@@ -70,6 +71,16 @@ def test_hand_off_only_to_a_warm_job_of_the_same_engine(service, backend, clock)
     batch = run(service.batcher_tick())
     assert backend.inbox == {} and batch.handoff_at is None  # sbatch, not the sdxl job
     assert backend.submit_engines == ["sdxl", "qwen21"]
+
+
+@pytest.mark.parametrize(("left_s", "handed_off"), [(700, False), (800, True)])
+def test_a_warm_qwen_job_needs_qwen_time_per_image(service, backend, clock, left_s, handed_off):
+    first, job_id = first_batch_done_and_warm(service, backend, clock)
+    # 4 images need 4 * 40 s (qwen21's budget) + 600 s spare = 760 s; at sdxl's 15 s, 700 s would fit
+    backend.go_warm(job_id, idle_until=clock() + 300, job_end=clock() + left_s, engine="qwen21")
+    service.submit([{"taskid": "q", "prompt": "a cat", "engine": "qwen21", "count": 4}])
+    batch = run(service.batcher_tick())
+    assert (batch.handoff_at is not None) is handed_off
 
 
 def test_engines_endpoint(client, service):

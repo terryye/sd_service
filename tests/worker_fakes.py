@@ -98,9 +98,13 @@ def generate(monkeypatch, tmp_path_factory):
     monkeypatch.setitem(sys.modules, "safetensors.torch", safetensors_torch)
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setitem(sys.modules, "diffusers", diffusers)
-    snapshot = tmp_path_factory.mktemp("hf_snapshot")
-    (snapshot / "transformer").mkdir()
-    (snapshot / "transformer" / "model.safetensors").write_bytes(b"w" * 1000)
+    # Like the HF cache: the snapshot's files are symlinks into blobs/.
+    cache = tmp_path_factory.mktemp("hf_cache")
+    (cache / "blobs").mkdir()
+    (cache / "blobs" / "abc123").write_bytes(b"w" * 1000)
+    snapshot = cache / "snapshots" / "rev"
+    (snapshot / "transformer").mkdir(parents=True)
+    (snapshot / "transformer" / "model.safetensors").symlink_to(cache / "blobs" / "abc123")
     hub = types.ModuleType("huggingface_hub")
     hub.snapshot_download = lambda repo, local_files_only: str(snapshot)
     monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
@@ -109,6 +113,7 @@ def generate(monkeypatch, tmp_path_factory):
     import generate as module
 
     module.calls, module.bad_seeds, module.lora = calls, bad_seeds, lora
+    module.STAGE_SPARE_BYTES = 0  # the test machine's own free disk must not matter
     yield module
     sys.modules.pop("generate", None)
 
@@ -125,7 +130,8 @@ def progress_of(env: Path, batch_id: str) -> list[dict]:
 
 def run_job(generate, tmp_path, monkeypatch, batch_id, *extra):
     monkeypatch.setattr(sys, "argv", ["generate.py", "--env", str(tmp_path / "env"), "--batch-id", batch_id,
-                                      "--loras", str(tmp_path / "loras"), *extra])
+                                      "--loras", str(tmp_path / "loras"), "--local", str(tmp_path / "local"),
+                                      *extra])
     assert generate.main() == 0
 
 

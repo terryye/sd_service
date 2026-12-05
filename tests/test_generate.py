@@ -20,7 +20,7 @@ def test_writes_images_and_one_progress_line_per_task(generate, tmp_path, monkey
             assert im.convert("RGB").getpixel((5, 5)) == (255, 255, 255)  # background whitened
     assert generate.calls == [[11, 12]]  # both candidates in one pass
     log = capsys.readouterr().out
-    steps = ("imports done", "prefetched 2 weight files",  # the VAE and SDXL repos
+    steps = ("imports done", "copied stabilityai/stable-diffusion-xl-base-1.0 to local disk: 1 files",
              "VAE loaded", "pipeline loaded", "moved to GPU", "apple: 2 image(s)")
     for step in steps:
         assert step in log
@@ -129,3 +129,19 @@ def test_no_idle_window_near_the_job_time_limit(generate, tmp_path, monkeypatch)
     run_job(generate, tmp_path, monkeypatch, "b1", "--job-id", "77", "--job-end", str(time.time() + 300),
             "--idle-s", "300")
     assert (env / "inbox" / "77").exists()  # never claimed: less than 10 minutes were left
+
+
+def test_the_model_is_copied_to_local_disk_as_real_files(generate, tmp_path, monkeypatch):
+    run_batch(generate, tmp_path, monkeypatch, [TASK])
+    copy = tmp_path / "local" / "stabilityai--stable-diffusion-xl-base-1.0" / "transformer" / "model.safetensors"
+    assert copy.is_file() and not copy.is_symlink() and copy.read_bytes() == b"w" * 1000
+
+
+def test_too_little_local_disk_loads_from_the_shared_cache(generate, tmp_path, monkeypatch, capsys):
+    import shutil
+
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: shutil._ntuple_diskusage(100, 100, 0))
+    out, progress = run_batch(generate, tmp_path, monkeypatch, [TASK])
+    log = capsys.readouterr().out
+    assert "from the shared cache: OSError('0 GB free on the local disk" in log
+    assert progress[0]["taskid"] == "apple"  # still generated

@@ -5,8 +5,25 @@ from pathlib import Path
 import pytest
 from conftest import run
 
-from gateway.cluster import SlurmBackend, parse_progress, parse_sacct, time_limit_minutes
+from gateway.cluster import (
+    ClusterError,
+    SlurmBackend,
+    nodes_to_exclude,
+    parse_progress,
+    parse_sacct,
+    time_limit_minutes,
+)
 from gateway.config import ENGINES, Config, load
+
+# Explorer's gpu partition, Dec 2026 (trimmed): `sinfo -h -p gpu -N -o '%N|%G|%f'`
+SINFO = """d1001|gpu:t4:4(S:0-1)|ib,cascadelake,prod
+d1026|gpu:a100:3|ib,zen2,prod
+d1028|gpu:a100:4|zen2,prod,ib,a100@80g
+d1029|gpu:a100:4|zen2,prod,ib,a100@80g
+d4052|gpu:h200:8|cascadelake,prod
+d4053|gpu:h200:8|cascadelake,prod
+c2177|gpu:v100-sxm2:4(S:0-1)|(null)
+"""
 
 
 def recording(config):
@@ -15,6 +32,8 @@ def recording(config):
 
     async def fake_run(args, stdin=None, timeout=120):
         calls.append(args)
+        if "sinfo" in args[-1]:
+            return SINFO
         return "4242\n" if "sbatch" in args[-1] else ""
 
     backend._run = fake_run
@@ -36,6 +55,7 @@ def test_time_limit():
     assert time_limit_minutes(200) == 140
     assert time_limit_minutes(4, base_minutes=30) == 31
     assert time_limit_minutes(10_000) == 480
+    assert time_limit_minutes(200, seconds_per_image=40) == 224
 
 
 @pytest.mark.parametrize("env", ["dev", "prod"])
@@ -84,3 +104,28 @@ def test_cleanup_cancels_duplicates_by_id_never_by_name():
     assert scancel.startswith("scancel 555 556") and "-n" not in scancel
     run(backend.cleanup("neu-dev-000002", []))
     assert not any("scancel" in c[-1] for c in calls[1:])
+
+
+def test_qwen_jobs_go_to_h200_or_80gb_a100_nodes_only():
+    assert nodes_to_exclude(SINFO, ENGINES["qwen21"].gpus) == ["c2177", "d1001", "d1026"]
+
+
+def test_an_unusable_node_listing_stops_the_submit():
+    for listing in ("", "garbage\n", "d1001|gpu:t4:4|ib,cascadelake,prod\n"):
+        with pytest.raises(ClusterError):
+            nodes_to_exclude(listing, ("h200", "a100@80g"))
+
+
+def test_qwen_submit_excludes_the_other_gpu_nodes():
+    backend, calls = recording(Config(user="ye.te", env="dev"))
+    assert run(backend.submit("neu-dev-000001", 20, ENGINES["qwen21"])) == "4242"
+    sinfo, submit = calls[0][-1], calls[1][-1]
+    assert sinfo.startswith("sinfo -h -p gpu -N")
+    assert "--partition=gpu --gres=gpu:1 --mem=96G --exclude=c2177,d1001,d1026 " in submit
+    assert "--time=104 " in submit  # 90 + 20 images at qwen21's 40 s
+
+
+def test_sdxl_submit_takes_any_gpu_without_asking_sinfo():
+    backend, calls = recording(Config(user="ye.te", env="dev"))
+    run(backend.submit("neu-dev-000001", 4, ENGINES["sdxl"]))
+    assert len(calls) == 1 and "--exclude" not in calls[0][-1]

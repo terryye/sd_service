@@ -232,7 +232,7 @@ The job writes `out/<batch_id>/<taskid>/v<version>/<prefix>_<n>.webp`. After eac
 
 ### 6.2 Submitting
 
-- **Slurm settings:** `sbatch --job-name=<batch_id> --dependency=singleton --export=ALL,NEU_IDLE_S=<idle_s>`, on the `gpu` partition with 1 GPU. The time limit is `job_minutes` (90) plus 15 seconds per image, capped at 8 hours. Start-up alone has taken from under 2 to over 11 minutes depending on the node, one job with a 10-minute base timed out before generating anything, and a warm job (6.5) may serve further batches. Fair share is charged for time used, not for the limit.
+- **Slurm settings:** `sbatch --job-name=<batch_id> --dependency=singleton --export=ALL,NEU_IDLE_S=<idle_s>`, on the `gpu` partition with 1 GPU of a type the engine fits on (7). The time limit is `job_minutes` (90) plus the engine's time per image (15 s for `sdxl`, 40 s for `qwen21`), capped at 8 hours. Start-up alone has taken from under 2 to over 11 minutes depending on the node, one job with a 10-minute base timed out before generating anything, and a warm job (6.5) may serve further batches. Fair share is charged for time used, not for the limit.
 - **Failed submissions:** `sbatch` can report a failure ("Unexpected message received") and still create the job, sometimes minutes later. So the gateway never resubmits blindly:
   - every submission of a batch reuses the same job name;
   - `--dependency=singleton` stops two copies from running at once;
@@ -270,7 +270,7 @@ sacct -n -X -P -u <user> -S now-7days --name=<batch_id> -o JobID,State ; tail pr
 Start-up (container, packages, loading SDXL) costs from under a minute to several minutes per job, plus the Slurm queue wait. So a job does not exit when its batch is done: it stays warm for `idle_s` (300 s) in case another batch comes.
 
 - **The worker** writes `out/<batch>/finished`, then announces itself in `workers/<job_id>.json` (`idle_until`, `job_end`) and checks `inbox/<job_id>` every 2 s. It stops waiting early when less than 10 minutes remain before its Slurm time limit, and removes the announcement when it exits.
-- **The batcher**, with a batch ready, reads the announcements and picks a RUNNING worker that is still warm for at least 15 s and has at least 15 s per image plus 10 minutes left before its time limit. It uploads `batch.json` and writes the batch ID into `inbox/<job_id>` (written as a temp file, then renamed). Otherwise it uses `sbatch`.
+- **The batcher**, with a batch ready, reads the announcements and picks a RUNNING worker that is still warm for at least 15 s and has at least the engine's time per image (15 or 40 s) plus 10 minutes left before its time limit. It uploads `batch.json` and writes the batch ID into `inbox/<job_id>` (written as a temp file, then renamed). Otherwise it uses `sbatch`.
 - **Claiming:** the worker renames `inbox/<job_id>`, an atomic step, then writes `out/<batch>/claimed` and runs the batch with the model already loaded. The poller tracks the batch by the worker's job ID.
 - **No claim:** after `handoff_timeout_s` (90 s), or as soon as the worker's job ends, the poller deletes the inbox file and sends the batch through `sbatch`. If the file is gone because the worker claimed it at that moment, the next poll sees `claimed`. If the hand-off never arrived (the inbox write failed), the batch goes to `sbatch` after twice the timeout. None of this counts as an attempt.
 - **Limits:** 5 minutes is well under IdleBot's 15-minute warning. A warm job holds a GPU and is charged to the account's fair share while it waits; `idle_s = 0` turns it off.
@@ -289,6 +289,7 @@ Start-up (container, packages, loading SDXL) costs from under a minute to severa
 - **Batch IDs never repeat.** A batch ID is `neu-<env>-<database id>-<sequence>`, for example `neu-prod-3fa9c2-000123`. The database ID is 6 random hex digits made once when the gateway's SQLite file is created. Batch IDs are Slurm job names and folder names on the cluster, so a gateway that starts with a fresh `data/` (a new machine, a lost database) must not reuse the old one's names: sacct would show it the old jobs under its own batch's name, the "lowest job ID wins" rule would pick an old job as the worker, and the gateway would cancel its real job as a duplicate.
 - **A pinned container.** RC can replace `/shared/container_repository/explorer/pytorch/pytorch_training.sif` at any time (it last changed on Oct 20, 2026), and a new torch or transformers inside it could break the pinned `diffusers`. The service runs from its own copy, `~/neu_service/pytorch.sif` (4.3 GB, one file, so shared storage handles it well). It is refreshed only on purpose, after testing in dev.
 - **Python packages:** `diffusers==0.42.1`, `peft==0.21.2` (for LoRAs) and their few missing dependencies are installed into node-local `/tmp` in each job.
+- **The model is copied to node-local `/tmp` before loading.** safetensors memory-maps the weights, so they are read by page faults when the model moves to the GPU, and from NFS each fault is a small network read: one job read at 7.7 MB/s and spent its whole time limit moving Qwen-Image-2.1 to the GPU. Reading the files ahead into the page cache was not enough, because on a busy node other jobs' cache pushed ours out first. The copy runs at whatever the shared storage gives, from 42 MB/s (13 minutes for Qwen-Image-2.1) to over 900 MB/s (36 s); loading from it then takes under a minute. With too little local disk the job loads from the shared cache instead.
 - **Disk:** the shared files take about 43 GB of the 75 GB home quota. Batch output is temporary and is removed after the gateway pulls it.
 
 ## 7. Image pipeline
@@ -298,10 +299,10 @@ Two engines; each task picks one (`engine`, default `default_engine` in `config.
 | | `qwen21` (default) | `sdxl` |
 |---|---|---|
 | Model | Qwen-Image-2.1, 40 steps, bf16 | SDXL base 1.0 + fp16-fix VAE, 30 steps, guidance 6.0 |
-| GPU, CPU memory | `gpu:h200:1`, 96 GB (about 40 GB of GPU memory; the cluster's `a100` mixes 40 and 80 GB cards) | `gpu:1`, 32 GB |
+| GPU, CPU memory | an H200 or an 80 GB A100 (about 40 GB of GPU memory), 96 GB. Slurm can't ask for either of two types, so the job asks for `gpu:1` and excludes every other GPU node, listed with `sinfo` at submit time | `gpu:1`, 32 GB |
 | Prompt limit | 512 tokens (Qwen tokenizer) | 77 tokens (CLIP tokenizer); its text encoders silently ignore the rest |
 | Negative prompt | none by default (the model is meant to run without guidance); a task's `negative_prompt` turns guidance on (`true_cfg_scale` 4.0, about twice the time) with the built-in terms included | always: the built-in terms plus the task's own |
-| Speed (H200) | about 6 s per image | about 2 s per image |
+| Speed per image | H200: about 6 s, 13 s with a negative prompt. A100 80 GB: about 15 s, 29 s with a negative prompt | H200: about 2 s |
 | LoRA styles | none configured | `[[styles]]` with `engine = "sdxl"` |
 | License | **non-commercial** (Qwen Research License: research and evaluation only) | CreativeML Open RAIL++-M |
 
