@@ -40,7 +40,7 @@ def confetti(seed: int) -> Image.Image:
 
 
 @pytest.fixture
-def generate(monkeypatch):
+def generate(monkeypatch, tmp_path_factory):
     """Import generate.py with fake GPU libraries. bad_seeds decide which seeds draw a wallpaper."""
     calls, bad_seeds, lora = [], set(), []
 
@@ -98,6 +98,12 @@ def generate(monkeypatch):
     monkeypatch.setitem(sys.modules, "safetensors.torch", safetensors_torch)
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setitem(sys.modules, "diffusers", diffusers)
+    snapshot = tmp_path_factory.mktemp("hf_snapshot")
+    (snapshot / "transformer").mkdir()
+    (snapshot / "transformer" / "model.safetensors").write_bytes(b"w" * 1000)
+    hub = types.ModuleType("huggingface_hub")
+    hub.snapshot_download = lambda repo, local_files_only: str(snapshot)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
     monkeypatch.syspath_prepend(str(CLUSTER))
     sys.modules.pop("generate", None)
     import generate as module

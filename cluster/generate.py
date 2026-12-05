@@ -137,7 +137,44 @@ def adapter_name(style: dict) -> str:
     return Path(style["lora"]).stem.replace(".", "_")
 
 
+PREFETCH_THREADS = 4
+PREFETCH_CHUNK = 16 * 2**20
+
+
+def prefetch(repos: list[str]) -> None:
+    """Read the models' weight files once, front to back, so loading them hits the page cache.
+
+    safetensors memory-maps the weights. On a node that had not read them before, each
+    page fault became a small NFS read: 7.7 MB/s on d4053 (Dec 2026), so a job spent its
+    whole time limit moving Qwen-Image-2.1 to the GPU, against 121 MB/s for a plain
+    sequential read of the same file. On a node that has them cached this takes seconds.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    from huggingface_hub import snapshot_download
+
+    files = [f for repo in repos for f in Path(snapshot_download(repo, local_files_only=True)).rglob("*.safetensors")]
+
+    def read(path: Path) -> int:
+        with open(path, "rb", buffering=0) as fh:
+            n = 0
+            while chunk := fh.read(PREFETCH_CHUNK):
+                n += len(chunk)
+            return n
+
+    start = time.monotonic()
+    with ThreadPoolExecutor(PREFETCH_THREADS) as pool:
+        total = sum(pool.map(read, files))
+    secs = time.monotonic() - start
+    stamp(f"prefetched {len(files)} weight files, {total / 1e9:.1f} GB in {secs:.0f}s"
+          f" ({total / 1e6 / max(secs, 0.001):.0f} MB/s)")
+
+
 def load_pipeline(engine: str):
+    try:
+        prefetch([QWEN21] if engine == "qwen21" else [SDXL_VAE, SDXL])
+    except Exception as e:  # only a speed-up: loading still works without it, just slower
+        stamp(f"prefetch skipped: {e!r}")
     if engine == "qwen21":
         pipe = diffusers.QwenImage21Pipeline.from_pretrained(QWEN21, dtype=torch.bfloat16)
     elif engine == "sdxl":

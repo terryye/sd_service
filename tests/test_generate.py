@@ -20,7 +20,9 @@ def test_writes_images_and_one_progress_line_per_task(generate, tmp_path, monkey
             assert im.convert("RGB").getpixel((5, 5)) == (255, 255, 255)  # background whitened
     assert generate.calls == [[11, 12]]  # both candidates in one pass
     log = capsys.readouterr().out
-    for step in ("imports done", "VAE loaded", "pipeline loaded", "moved to GPU", "apple: 2 image(s)"):
+    steps = ("imports done", "prefetched 2 weight files",  # the VAE and SDXL repos
+             "VAE loaded", "pipeline loaded", "moved to GPU", "apple: 2 image(s)")
+    for step in steps:
         assert step in log
 
 
