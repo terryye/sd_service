@@ -5,8 +5,20 @@ from __future__ import annotations
 import sys
 import time
 
+import pytest
 from PIL import Image
-from worker_fakes import CLUSTER, TASK, confetti, progress_of, run_batch, run_job, sticker, wallpaper, write_batch
+from worker_fakes import (
+    CLUSTER,
+    QWEN21_CACHED,
+    TASK,
+    confetti,
+    progress_of,
+    run_batch,
+    run_job,
+    sticker,
+    wallpaper,
+    write_batch,
+)
 
 
 def test_writes_images_and_one_progress_line_per_task(generate, tmp_path, monkeypatch, capsys):
@@ -145,3 +157,96 @@ def test_too_little_local_disk_loads_from_the_shared_cache(generate, tmp_path, m
     log = capsys.readouterr().out
     assert "from the shared cache: OSError('0 GB free on the local disk" in log
     assert progress[0]["taskid"] == "apple"  # still generated
+
+
+def slow_reads(generate, monkeypatch, delay=0.3):
+    """The shared cache crawls: each file's first read stalls, so the first speed check sees nothing moved."""
+    real_open = open
+
+    class Stalling:
+        def __init__(self, f):
+            self.f, self.first = f, True
+
+        def read(self, n=-1):
+            if self.first:
+                self.first = False
+                time.sleep(delay)
+            return self.f.read(n)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.f.close()
+
+    def fake_open(path, mode="r", *args, **kwargs):
+        f = real_open(path, mode, *args, **kwargs)
+        return Stalling(f) if mode == "rb" else f
+
+    monkeypatch.setattr(generate, "open", fake_open, raising=False)
+    monkeypatch.setattr(generate, "STAGE_PROBE_S", 0.05)
+
+
+MODEL = {"config.json": b"c", "weights.safetensors": b"w" * 1000}
+WANTED = ("*.json", "*.safetensors")
+
+
+def test_a_slow_shared_cache_switches_to_hugging_face(generate, tmp_path, monkeypatch, capsys):
+    slow_reads(generate, monkeypatch)
+    generate.hub.cache_files("org/model", MODEL, "abc")
+    generate.hub.remote["org/model"] = {**MODEL, "unwanted.bin": b"x"}
+    dest = generate.stage(generate.Source("org/model", "abc", WANTED), tmp_path)
+    assert {f.name: f.read_bytes() for f in dest.iterdir()} == MODEL
+    assert generate.hub.downloads == [("org/model", "abc", ["config.json", "weights.safetensors"])]
+    log = capsys.readouterr().out
+    assert "the shared cache is slow; downloading 2 files of org/model from Hugging Face" in log
+    assert "downloaded org/model from Hugging Face: 2 files" in log
+
+
+def test_a_failed_download_finishes_the_copy(generate, tmp_path, monkeypatch, capsys):
+    slow_reads(generate, monkeypatch)
+    generate.hub.cache_files("org/model", MODEL, "abc")
+    generate.hub.fail_downloads = True
+    dest = generate.stage(generate.Source("org/model", "abc", WANTED), tmp_path)
+    assert {f.name: f.read_bytes() for f in dest.iterdir()} == MODEL
+    assert "download failed, copying from the shared cache instead: ConnectionError" in capsys.readouterr().out
+
+
+def test_files_missing_from_the_shared_cache_are_downloaded(generate, tmp_path):
+    generate.hub.cache_files("org/model", {"config.json": b"c"}, "abc")
+    generate.hub.remote["org/model"] = MODEL
+    dest = generate.stage(generate.Source("org/model", "abc", WANTED), tmp_path)
+    assert {f.name: f.read_bytes() for f in dest.iterdir()} == MODEL
+    assert generate.hub.downloads == [("org/model", "abc", ["*.safetensors"])]  # config.json was copied
+
+
+def test_a_source_without_a_file_list_is_never_downloaded(generate, tmp_path):
+    del generate.hub.cached["*"]
+    with pytest.raises(FileNotFoundError):
+        generate.stage(generate.Source("org/model"), tmp_path)
+    assert generate.hub.downloads == []
+
+
+def test_qwen21_loads_the_official_model_with_the_quantized_weights_in_bf16(generate, tmp_path, monkeypatch,
+                                                                           capsys):
+    generate.hub.cache_files(generate.QWEN21, {
+        **QWEN21_CACHED, "transformer/diffusion_pytorch_model-00001-of-00002.safetensors": b"bf16",
+        "text_encoder/model-00001-of-00004.safetensors": b"bf16"}, generate.QWEN21_REV)
+    generate.hub.cache_files(generate.QWEN21_QUANT, {
+        generate.QWEN21_TRANSFORMER: b"int8", generate.QWEN21_TEXT_ENCODER: b"fp8", "samples/a.png": b"png"},
+        generate.QWEN21_QUANT_REV)
+    env = tmp_path / "env"
+    write_batch(env, "neu-test-000001", [TASK])
+    batch = env / "batches" / "neu-test-000001" / "batch.json"
+    batch.write_text(batch.read_text().replace('"batch_id"', '"engine": "qwen21", "batch_id"'))
+    run_job(generate, tmp_path, monkeypatch, "neu-test-000001")
+
+    model = tmp_path / "local" / "Qwen--Qwen-Image-2.1"
+    assert ("qwen21", str(model)) in generate.lora
+    files = {f.relative_to(model).as_posix(): f.read_bytes() for f in model.rglob("*") if f.is_file()}
+    assert files == {**QWEN21_CACHED, "transformer/diffusion_pytorch_model.safetensors": b"bf16 from int8",
+                     "text_encoder/model.safetensors": b"bf16 from fp8"}  # the official bf16 shards stay behind
+    assert not list((tmp_path / "local" / "unsloth--Qwen-Image-2.1-FP8").iterdir())  # converted, then removed
+    assert "converted the quantized weights to bf16" in capsys.readouterr().out
+    assert progress_of(env, "neu-test-000001")[0]["taskid"] == "apple"
+    assert generate.hub.downloads == []  # everything came from the shared cache

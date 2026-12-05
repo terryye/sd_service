@@ -29,7 +29,9 @@ import argparse
 import json
 import os
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from fnmatch import fnmatch
 from pathlib import Path
 
 import diffusers
@@ -42,6 +44,15 @@ SDXL_VAE = "madebyollin/sdxl-vae-fp16-fix"
 SDXL_STEPS = 30
 SDXL_GUIDANCE = 6.0
 QWEN21 = "Qwen/Qwen-Image-2.1"
+QWEN21_REV = "d26bb61231c349cf6b7896fa83353113880e1ba3"
+# From the official repo: everything but its bf16 weights, which come from QWEN21_QUANT.
+QWEN21_FILES = ("model_index.json", "processor/*", "scheduler/*", "vae/*", "transformer/config.json",
+                "text_encoder/config.json", "text_encoder/generation_config.json")
+QWEN21_QUANT = "unsloth/Qwen-Image-2.1-FP8"  # no official quantized release exists (Dec 2026)
+QWEN21_QUANT_REV = "bb21a8ba7f0371c19ad1f72c82a5e8fc10f39939"
+QWEN21_TRANSFORMER = "Qwen-Image-2.1-INT8.safetensors"  # 7.3 GB; bf16 is 14.2 GB
+QWEN21_TEXT_ENCODER = "Qwen-Image-2.1-text_encoder-FP8.safetensors"  # 9.4 GB; bf16 is 17.5 GB
+QWEN21_LOCAL_BYTES = 55 * 10**9  # quantized files, their bf16 conversion and the VAE, at the peak
 QWEN21_STEPS = 40  # the model card's setting
 QWEN21_CFG = 4.0  # only used when a task has a negative prompt; 2.1 is meant to run without guidance
 SIZE = 1024
@@ -138,11 +149,34 @@ def adapter_name(style: dict) -> str:
 
 
 STAGE_THREADS = 4
+STAGE_DOWNLOADS = 8  # parallel Hugging Face downloads
+STAGE_CHUNK = 16 * 2**20
+STAGE_PROBE_S = 20.0  # how often the copy speed is checked
+STAGE_MIN_RATE = 100 * 10**6  # bytes/s; a slower copy switches to Hugging Face
 STAGE_SPARE_BYTES = 20 * 10**9  # leave this much of the node's /tmp to other jobs
 
 
-def stage(repo: str, local: Path) -> Path:
-    """Copy a model from the shared HF cache to the node's local disk, and return the copy.
+@dataclass(frozen=True)
+class Source:
+    """Files of one Hugging Face repo that a model is loaded from."""
+
+    repo: str
+    revision: str | None = None  # a commit, so the files can't change under us
+    # Glob patterns of the files to use. Empty: whatever the shared cache holds, and no
+    # Hugging Face fallback (the repo has far more files than the model needs).
+    files: tuple[str, ...] = ()
+
+
+def check_free(path: Path, need: int) -> None:
+    import shutil
+
+    free = shutil.disk_usage(path).free
+    if free < need + STAGE_SPARE_BYTES:
+        raise OSError(f"{free / 1e9:.0f} GB free on the local disk, {need / 1e9:.0f} GB needed")
+
+
+def stage(source: Source, local: Path) -> Path:
+    """Put a model's files on the node's local disk, and return that directory.
 
     safetensors memory-maps the weights, so they are read by page faults when the model
     moves to the GPU. From NFS each fault is a small network read: 7.7 MB/s on d4053
@@ -150,47 +184,202 @@ def stage(repo: str, local: Path) -> Path:
     Reading the files ahead into the page cache was not enough: on a node whose memory
     was full of other jobs' cache, ours was evicted before it was used. A local copy
     makes the faults local disk reads, whatever happens to the cache.
-    """
-    import shutil
-    from concurrent.futures import ThreadPoolExecutor
 
+    The copy comes from the shared HF cache, which is usually fast (80-400 MB/s, or
+    seconds when the node still has it in memory) but sometimes crawls: 11 MB/s on
+    d4054 and 5-8 MB/s on d4053 (Dec 2026), when a 33 GB copy took most of the hour
+    before IdleBot cancels a job whose GPU sits idle. Every cluster filesystem is on the
+    same storage, so the fallback is Hugging Face itself (278 MB/s from a compute
+    node): when the copy is slower than STAGE_MIN_RATE, the files not yet copied are
+    downloaded instead. If that fails, the copy goes on.
+    """
     from huggingface_hub import snapshot_download
 
-    snapshot = Path(snapshot_download(repo, local_files_only=True))
-    files = [f for f in snapshot.rglob("*") if f.is_file()]  # is_file follows the cache's symlinks
-    size = sum(f.stat().st_size for f in files)
-    dest = local / repo.replace("/", "--")
+    dest = local / source.repo.replace("/", "--")
     dest.mkdir(parents=True, exist_ok=True)
-    free = shutil.disk_usage(dest).free
-    if free < size + STAGE_SPARE_BYTES:
-        raise OSError(f"{free / 1e9:.0f} GB free on the local disk, {size / 1e9:.0f} GB needed")
-
-    def copy(f: Path) -> None:
-        target = dest / f.relative_to(snapshot)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(f, target)
+    try:
+        snapshot = cached_snapshot(source)
+    except Exception as e:
+        if not source.files:
+            raise
+        stamp(f"{source.repo} is not in the shared cache: {e!r}")
+        snapshot = None
+    cached: dict[str, Path] = {}  # relative path -> file in the shared cache
+    uncached: list[str] = []  # patterns no cached file matches
+    if snapshot is not None:
+        candidates = [f for f in snapshot.rglob("*") if f.is_file()]  # is_file follows the cache's symlinks
+        for pattern in source.files or ("*",):
+            matched = [f for f in candidates if fnmatch(f.relative_to(snapshot).as_posix(), pattern)]
+            cached.update((f.relative_to(snapshot).as_posix(), f) for f in matched)
+            if not matched and source.files:
+                uncached.append(pattern)
+    else:
+        uncached = list(source.files)
+    check_free(dest, sum(f.stat().st_size for f in cached.values()))
 
     start = time.monotonic()
-    with ThreadPoolExecutor(STAGE_THREADS) as pool:
-        list(pool.map(copy, files))
-    secs = time.monotonic() - start
-    stamp(f"copied {repo} to local disk: {len(files)} files, {size / 1e9:.1f} GB in {secs:.0f}s"
-          f" ({size / 1e6 / max(secs, 0.001):.0f} MB/s)")
+    copied, moved = copy_files(cached, dest, probe=bool(source.files))
+    rest = sorted(set(cached) - copied)
+    if copied:
+        secs = time.monotonic() - start
+        stamp(f"copied {source.repo} to local disk: {len(copied)} files, {moved / 1e9:.1f} GB in {secs:.0f}s"
+              f" ({moved / 1e6 / max(secs, 0.001):.0f} MB/s)")
+    if rest or uncached:
+        if rest:
+            stamp(f"the shared cache is slow; downloading {len(rest)} files of {source.repo} from Hugging Face")
+        start = time.monotonic()
+        try:
+            # cache_dir: an empty one on local disk. With the default (HF_HOME, the shared cache)
+            # snapshot_download finds the files there and "downloads" them by copying from the
+            # same slow storage: 8 MB/s on c0593 (Dec 2026).
+            snapshot_download(source.repo, revision=source.revision, allow_patterns=rest + uncached,
+                              local_dir=dest, cache_dir=local / ".hf-download", max_workers=STAGE_DOWNLOADS)
+        except Exception as e:
+            if uncached:
+                raise
+            stamp(f"download failed, copying from the shared cache instead: {e!r}")
+            copy_files({rel: cached[rel] for rel in rest}, dest, probe=False)
+        else:
+            fetched = [f for f in dest.rglob("*") if f.is_file() and ".cache" not in f.relative_to(dest).parts
+                       and f.relative_to(dest).as_posix() not in copied]
+            got, secs = sum(f.stat().st_size for f in fetched), time.monotonic() - start
+            stamp(f"downloaded {source.repo} from Hugging Face: {len(fetched)} files, {got / 1e9:.1f} GB in"
+                  f" {secs:.0f}s ({got / 1e6 / max(secs, 0.001):.0f} MB/s)")
     return dest
 
 
+def cached_snapshot(source: Source) -> Path:
+    """The shared cache's folder for source's revision.
+
+    A pinned revision is looked up directly: snapshot_download(local_files_only=True)
+    refuses a snapshot whose index lists files that are not there, and the cache keeps
+    only the files the job uses (the official Qwen-Image-2.1 bf16 weights were deleted).
+    """
+    from huggingface_hub import constants, snapshot_download
+
+    if source.revision is None:
+        return Path(snapshot_download(source.repo, local_files_only=True))
+    path = Path(constants.HF_HUB_CACHE) / f"models--{source.repo.replace('/', '--')}" / "snapshots" / source.revision
+    if not path.is_dir():
+        raise FileNotFoundError(f"no {path}")
+    return path
+
+
+def copy_files(files: dict[str, Path], dest: Path, probe: bool) -> tuple[set[str], int]:
+    """Copy files (relative path -> source) into dest, STAGE_THREADS at a time.
+
+    With probe, every STAGE_PROBE_S the speed over that interval is checked, and below
+    STAGE_MIN_RATE the copy stops. Returns the files copied completely (an unfinished
+    one is deleted) and the bytes they hold.
+    """
+    import threading
+    from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+
+    stop = threading.Event()
+    lock = threading.Lock()
+    moved = [0]
+
+    def copy(rel: str) -> bool:
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(files[rel], "rb") as src, open(target, "wb") as out:
+            while chunk := src.read(STAGE_CHUNK):
+                if stop.is_set():
+                    break
+                out.write(chunk)
+                with lock:
+                    moved[0] += len(chunk)
+            else:
+                return True
+        target.unlink()
+        return False
+
+    with ThreadPoolExecutor(STAGE_THREADS) as pool:
+        futures = {pool.submit(copy, rel): rel for rel in files}
+        seen, last = 0, time.monotonic()
+        while True:
+            done, pending = wait(futures, timeout=STAGE_PROBE_S if probe else None, return_when=FIRST_EXCEPTION)
+            if any(f.exception() for f in done):
+                stop.set()
+                break
+            if not pending:
+                break
+            now = time.monotonic()
+            with lock:
+                rate, seen, last = (moved[0] - seen) / (now - last), moved[0], now
+            if rate < STAGE_MIN_RATE:
+                stamp(f"copying at {rate / 1e6:.0f} MB/s")
+                stop.set()
+                break
+    ok = {rel for f, rel in futures.items() if f.result()}  # result() raises a failed copy's error
+    return ok, sum(files[rel].stat().st_size for rel in ok)
+
+
+def dequantize(src: Path, dst: Path) -> None:
+    """Write a quantized checkpoint as the plain bf16 one the official model loads.
+
+    unsloth's INT8 transformer stores each linear weight as torchao Int8Tensor parts:
+    <name>._weight_qdata (int8), _weight_scale (float32, per row) and _weight_zero_point;
+    the weight is (qdata - zero_point) * scale. Its FP8 text encoder is a plain cast to
+    float8_e4m3, no scales. Everything else is stored as is. Runs on the GPU when there
+    is one; the CPU job has only 4 cores.
+    """
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    out = {}
+    with safe_open(str(src), "pt", device=device) as f:
+        for key in f.keys():
+            if key.endswith(("._weight_scale", "._weight_zero_point")):
+                continue
+            if key.endswith("._weight_qdata"):
+                name = key.removesuffix("._weight_qdata")
+                q = f.get_tensor(key).float()
+                scale = f.get_tensor(f"{name}._weight_scale").float()
+                zero = f.get_tensor(f"{name}._weight_zero_point").float()
+                per = q.shape[-1] // scale.shape[-1]  # columns per scale
+                w = (q - zero.repeat_interleave(per, -1)) * scale.repeat_interleave(per, -1)
+                out[f"{name}.weight"] = w.to(torch.bfloat16).cpu()
+            else:
+                out[key] = f.get_tensor(key).to(torch.bfloat16).cpu()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    save_file(out, str(dst))
+
+
+def stage_qwen21(local: Path) -> Path:
+    """Qwen-Image-2.1 on local disk, with unsloth's INT8 transformer and FP8 text encoder.
+
+    The quantized files are half the size of the official bf16 ones (17 GB, not 33 GB),
+    which halves the copy or download. They are turned back into bf16 here, so the GPU
+    runs exactly the official model, with weights rounded the way unsloth rounded them.
+    """
+    local.mkdir(parents=True, exist_ok=True)
+    check_free(local, QWEN21_LOCAL_BYTES)
+    base = stage(Source(QWEN21, QWEN21_REV, QWEN21_FILES), local)
+    quant = stage(Source(QWEN21_QUANT, QWEN21_QUANT_REV, (QWEN21_TRANSFORMER, QWEN21_TEXT_ENCODER)), local)
+    start = time.monotonic()
+    for name, target in ((QWEN21_TRANSFORMER, "transformer/diffusion_pytorch_model.safetensors"),
+                         (QWEN21_TEXT_ENCODER, "text_encoder/model.safetensors")):
+        dequantize(quant / name, base / target)
+        (quant / name).unlink()
+    stamp(f"converted the quantized weights to bf16 in {time.monotonic() - start:.0f}s")
+    return base
+
+
 def load_pipeline(engine: str, local: Path | None = None):
-    repos = [QWEN21] if engine == "qwen21" else [SDXL_VAE, SDXL]
-    where = {repo: repo for repo in repos}
-    if local is not None:
-        for repo in repos:
-            try:
-                where[repo] = str(stage(repo, local))
-            except Exception as e:  # loading from the shared cache still works, just slowly
-                stamp(f"loading {repo} from the shared cache: {e!r}")
     if engine == "qwen21":
-        pipe = diffusers.QwenImage21Pipeline.from_pretrained(where[QWEN21], dtype=torch.bfloat16)
+        if local is None:
+            raise ValueError("qwen21 needs --local: its quantized weights are converted on local disk")
+        pipe = diffusers.QwenImage21Pipeline.from_pretrained(str(stage_qwen21(local)), dtype=torch.bfloat16)
     elif engine == "sdxl":
+        where = {repo: repo for repo in (SDXL_VAE, SDXL)}
+        if local is not None:
+            for repo in where:
+                try:
+                    where[repo] = str(stage(Source(repo), local))
+                except Exception as e:  # loading from the shared cache still works, just slowly
+                    stamp(f"loading {repo} from the shared cache: {e!r}")
         vae = diffusers.AutoencoderKL.from_pretrained(where[SDXL_VAE], dtype=torch.float16)
         stamp("VAE loaded")
         pipe = diffusers.StableDiffusionXLPipeline.from_pretrained(
