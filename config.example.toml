@@ -14,6 +14,8 @@ env = "dev"                   # "prod" on the server: ~/neu_service/<env>/ and n
 
 [queue]
 max_batch_images = 200
+max_jobs = 4                  # Slurm jobs at once (1 GPU each); the gpu partition allows 4 per user
+split_min_images = 10         # a backlog is split over free jobs, but no batch gets fewer images
 max_wait_s = 60
 max_attempts = 3
 idle_s = 300                  # keep a job warm this long after its batch for the next one; 0 = off

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import secrets
 import shutil
@@ -186,12 +187,14 @@ class Service:
     # ---- batcher ------------------------------------------------------------------
 
     async def batcher_tick(self) -> Batch | None:
-        """Form and submit a batch when none is in flight and a limit is hit (DESIGN.md 5)."""
+        """Form and submit batches while a job slot is free and a limit is hit (DESIGN.md 5).
+
+        Returns the first batch formed, or None.
+        """
         async with self.lock:
-            if self.db.in_flight():
-                return None
+            free = self.c.max_jobs - len(self.db.in_flight())
             queued = self.db.queued()
-            if not queued:
+            if free <= 0 or not queued:
                 return None
             total = sum(t.count for t in queued)
             now = self.clock()
@@ -200,30 +203,48 @@ class Service:
             # no start-up to share, so send almost at once.
             warm = self.c.idle_s > 0 and any(w.state == "RUNNING" and w.engine == queued[0].engine
                                              and w.idle_until - now >= 15 for w in self.warm)
-            max_wait = self.c.warm_wait_s if warm else self.c.max_wait_s
+            max_wait = min(self.c.warm_wait_s, self.c.max_wait_s) if warm else self.c.max_wait_s
             if total < self.c.max_batch_images and waited < max_wait:
                 return None
+            # Once a limit is hit, everything queued goes, spread over the free job slots.
+            first = None
+            while free > 0:
+                batch = await self._form_batch(free)
+                if batch is None:
+                    break
+                first = first or batch
+                free -= 1
+            return first
+
+    async def _form_batch(self, free: int) -> Batch | None:
+        """Claim the oldest tasks of one engine as a batch and send it; None when nothing is queued."""
+        while queued := self.db.queued():
             # One engine per batch, so a job loads one model: the oldest task's engine.
             engine = queued[0].engine
-            queued = [t for t in queued if t.engine == engine]
+            tasks = [t for t in queued if t.engine == engine]
+            # Split this engine's backlog evenly over the free slots, but never into batches
+            # so small that a job's start-up outweighs its generation.
+            size = min(self.c.max_batch_images,
+                       max(self.c.split_min_images, math.ceil(sum(t.count for t in tasks) / free)))
             chosen, images = [], 0
-            for t in queued:  # first in, first out; a task is never split
-                if images + t.count > self.c.max_batch_images:
+            for t in tasks:  # first in, first out; a task is never split
+                if chosen and images + t.count > size:
                     break
-                chosen.append(t.taskid)
-                images += t.count
-            for t in queued:
-                if t.taskid in chosen and t.style and t.style not in self.c.styles:
+                if t.style and t.style not in self.c.styles:
                     # The style was removed from config.toml after the task was queued.
                     self.db.fail_task(t.taskid, f"style {t.style!r} is no longer configured")
-                    chosen.remove(t.taskid)
-            if not chosen:
-                return None
-            batch = self.db.claim_batch(self.c.batch_prefix, chosen, engine)
-            log.info("batch %s: %d tasks, %d images, engine %s", batch.batch_id, len(chosen), images, engine)
-            if not (self.c.idle_s > 0 and await self._try_hand_off(batch, images)):
-                await self._try_submit(batch)
-            return self.db.get_batch(batch.batch_id)
+                    continue
+                chosen.append(t.taskid)
+                images += t.count
+            if chosen:
+                break
+        else:
+            return None
+        batch = self.db.claim_batch(self.c.batch_prefix, chosen, engine)
+        log.info("batch %s: %d tasks, %d images, engine %s", batch.batch_id, len(chosen), images, engine)
+        if not (self.c.idle_s > 0 and await self._try_hand_off(batch, images)):
+            await self._try_submit(batch)
+        return self.db.get_batch(batch.batch_id)
 
     async def _try_hand_off(self, batch: Batch, images: int) -> bool:
         """Give the batch to a warm job instead of sbatch: no queue wait, no start-up (DESIGN.md 6.5)."""
@@ -235,11 +256,13 @@ class Service:
         now = self.clock()
         # generation, plus ten minutes to spare before the job's time limit
         need = ENGINES[batch.engine].seconds_per_image * images + 600
+        # A job that holds another in-flight batch, such as one handed off but not yet claimed, is busy.
+        busy = {b.job_id for b in self.db.in_flight() if b.batch_id != batch.batch_id}
         fit = [w for w in workers
                if w.state == "RUNNING" and w.engine == batch.engine and w.idle_until - now >= 15
-               and w.job_end - now >= need]
+               and w.job_end - now >= need and w.job_id not in busy]
         if not fit:
-            if workers:
+            if any(w.state == "RUNNING" and w.idle_until > now for w in workers):  # not a stale announcement
                 log.info("batch %s: no warm job fits (%d images, need %.0fs left); using sbatch",
                          batch.batch_id, images, need)
             return False
@@ -312,6 +335,12 @@ class Service:
                 except ClusterError as exc:
                     self._cluster_failed()
                     log.warning("batch %s: poll failed: %s", batch.batch_id, exc)
+            if self.c.idle_s > 0 and len(batches) < self.c.max_jobs:
+                # A job that finished its batch while others run may be warm for the next one.
+                try:
+                    self._see_warm(await self.backend.warm_workers())
+                except ClusterError:
+                    pass
 
     async def _poll_batch(self, batch: Batch) -> None:
         result = await self.backend.poll(batch.batch_id, batch.job_id)

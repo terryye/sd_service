@@ -27,6 +27,7 @@ def test_small_batch_waits_for_the_time_limit(service, backend, clock):
 
 
 def test_full_batch_goes_at_once_and_tasks_are_never_split(service, backend):
+    tune(service, max_jobs=1)
     for i in range(51):
         add(service, f"t{i:02d}", count=4)  # 204 images queued
     batch = run(service.batcher_tick())
@@ -36,8 +37,45 @@ def test_full_batch_goes_at_once_and_tasks_are_never_split(service, backend):
     assert service.db.get_task("t50").result == "queued"
 
 
-def test_one_batch_in_flight_at_a_time(service, backend, clock):
+def test_a_backlog_is_split_evenly_over_the_free_jobs(service, backend):
+    for i in range(51):
+        add(service, f"t{i:02d}", count=4)  # 204 images: a full batch, so it goes at once
+    run(service.batcher_tick())
+    batches = service.db.in_flight()
+    assert [len(b.tasks) for b in batches] == [12, 13, 13, 13]  # 48, then 52 each
+    assert [t for b in batches for t in b.tasks] == [f"t{i:02d}" for i in range(51)]  # first in, first out
+    assert backend.submits == [b.batch_id for b in batches]  # one Slurm job each
+
+
+def test_a_backlog_beyond_the_free_jobs_waits_for_one(service, backend):
+    for i in range(250):
+        add(service, f"t{i:03d}", count=4)  # 1000 images
+    run(service.batcher_tick())
+    assert [len(b.tasks) for b in service.db.in_flight()] == [50, 50, 50, 50]  # 200 images each
+    assert len(service.db.queued()) == 50
+    assert run(service.batcher_tick()) is None  # every job slot is taken
+
+
+def test_a_small_backlog_is_not_split_below_the_minimum(service, backend):
     tune(service, max_wait_s=0)
+    for i in range(6):
+        add(service, f"t{i}", count=4)  # 24 images over 4 free jobs would be 6 each
+    run(service.batcher_tick())
+    # At least 10 images, and tasks are never split: 8 images each.
+    assert [len(b.tasks) for b in service.db.in_flight()] == [2, 2, 2]
+
+
+def test_free_slots_take_new_tasks_while_other_batches_run(service, backend):
+    tune(service, max_wait_s=0)
+    add(service, "a")
+    first = run(service.batcher_tick())
+    add(service, "b")
+    second = run(service.batcher_tick())
+    assert second.tasks == ["b"] and backend.submits == [first.batch_id, second.batch_id]
+
+
+def test_max_jobs_caps_the_batches_in_flight(service, backend, clock):
+    tune(service, max_wait_s=0, max_jobs=1)
     add(service, "a")
     first = run(service.batcher_tick())
     add(service, "b")
@@ -387,6 +425,39 @@ def test_hand_off_that_never_arrived_falls_back_to_sbatch(service, backend, cloc
     clock.advance(100)
     run(service.poller_tick())  # twice the timeout and still no claim: it never arrived
     assert service.db.get_batch(second.batch_id).state == "submitting"
+
+
+def test_a_warm_job_gets_one_batch_however_many_are_formed(service, backend, clock):
+    first, job_id = first_batch_done_and_warm(service, backend, clock)
+    for i in range(12):
+        add(service, f"t{i}", count=4)  # 48 images: four batches
+    clock.advance(5)  # the warm wait
+    run(service.batcher_tick())
+    batches = service.db.in_flight()
+    assert len(batches) == 4
+    assert backend.inbox == {job_id: batches[0].batch_id}  # a second hand-off would overwrite the inbox
+    assert backend.submits == [first.batch_id] + [b.batch_id for b in batches[1:]]
+
+
+def test_a_job_that_goes_warm_while_others_run_is_seen(service, backend, clock):
+    tune(service, max_wait_s=60)
+    add(service, "a")
+    clock.advance(60)
+    first = run(service.batcher_tick())
+    add(service, "b")
+    clock.advance(60)
+    second = run(service.batcher_tick())
+    job_id = backend.jobs[first.batch_id][0][0]
+    backend.set_state(first.batch_id, "RUNNING")
+    backend.set_state(second.batch_id, "RUNNING")
+    backend.finish_task(first.batch_id, "a")
+    backend.finish(first.batch_id)
+    backend.go_warm(job_id, idle_until=clock() + 300, job_end=clock() + 5000)
+    run(service.poller_tick())  # the second batch is still in flight
+    add(service, "c")
+    clock.advance(5)
+    third = run(service.batcher_tick())  # after the warm wait, not the full minute
+    assert third is not None and backend.inbox == {job_id: third.batch_id}
 
 
 def test_warm_job_too_close_to_its_time_limit_is_not_used(service, backend, clock):

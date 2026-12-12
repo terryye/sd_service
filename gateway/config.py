@@ -113,6 +113,9 @@ class Config:
     env: str = "dev"
     # [queue]
     max_batch_images: int = 200
+    # Slurm jobs running batches at once; the gpu partition allows 4 GPUs (1 per job) per user.
+    max_jobs: int = 4
+    split_min_images: int = 10  # a backlog split over several jobs: no batch smaller than this
     max_wait_s: float = 60
     max_attempts: int = 3
     batcher_interval_s: float = 5
@@ -172,8 +175,8 @@ class Config:
 _SECTIONS = {
     "server": {"listen", "data_dir"},
     "cluster": {"user", "login_host", "xfer_host", "ssh_key", "remote_dir", "env"},
-    "queue": {"max_batch_images", "max_wait_s", "max_attempts", "batcher_interval_s", "idle_s", "handoff_timeout_s",
-              "job_minutes", "warm_wait_s"},
+    "queue": {"max_batch_images", "max_jobs", "split_min_images", "max_wait_s", "max_attempts", "batcher_interval_s",
+              "idle_s", "handoff_timeout_s", "job_minutes", "warm_wait_s"},
     "poll": {"interval_s", "unreachable_after_s", "resubmit_after_s"},
     "limits": {"max_tasks_per_request", "max_ids_per_status", "min_disk_free_gb"},
     "generation": {"default_engine"},

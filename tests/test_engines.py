@@ -55,12 +55,7 @@ def test_a_batch_holds_one_engine_oldest_first(service, backend, clock):
                     {"taskid": "s2", "prompt": "c", "engine": "sdxl"}])
     first = run(service.batcher_tick())
     assert first.tasks == ["s1", "s2"] and first.engine == "sdxl"
-    backend.set_state(first.batch_id, "RUNNING")
-    for t in first.tasks:
-        backend.finish_task(first.batch_id, t)
-    backend.finish(first.batch_id)
-    run(service.poller_tick())
-    second = run(service.batcher_tick())
+    [_, second] = service.db.in_flight()  # the next free job takes the other engine
     assert second.tasks == ["q1"] and second.engine == "qwen21"
     assert backend.submit_engines == ["sdxl", "qwen21"]
 

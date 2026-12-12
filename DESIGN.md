@@ -193,13 +193,14 @@ batches(batch_id TEXT PRIMARY KEY, slurm_job_id TEXT, job_name TEXT, state TEXT,
         submitted TEXT, last_progress TEXT, polled TEXT)
 ```
 
-**The batcher** checks every 5 seconds. It forms a batch when:
-- **No batch is in flight.** Only one Slurm job runs at a time. A full batch of 200 images takes about 30 minutes of generation, which is plenty for a dictionary.
-- **And either limit is hit:** the queued tasks add up to 200 images, or the oldest queued task has waited 60 seconds.
+**The batcher** checks every 5 seconds. It forms batches when:
+- **A job slot is free.** Up to `max_jobs` (4) batches are in flight at once, each in its own Slurm job with one GPU. The `gpu` partition's QoS allows 1 GPU per job, 4 GPUs and 4 running jobs per user, and 8 jobs queued or running; one job with several GPUs would need the `multigpu` partition, which RC grants only on request. The limits count all of the user's jobs, so `dev`, `prod`, warm jobs and jobs started by hand share them: a job over the limit waits in the queue.
+- **And either limit is hit:** the queued tasks add up to 200 images, or the oldest queued task has waited 60 seconds (5 seconds while a job of its engine is warm, 6.5).
 
-How a batch is filled:
-- **Order:** first in, first out.
-- **Size:** at most 200 images, counted as the sum of `count`. A task is never split across batches.
+How batches are filled:
+- **Everything queued goes,** spread over the free slots, until the slots run out; the rest waits for a slot.
+- **Order:** first in, first out. One engine per batch, the oldest task's first.
+- **Size:** an engine's queued images divided evenly over the free slots, but at least `split_min_images` (10) and at most 200 images, counted as the sum of `count`. A task is never split across batches. The minimum keeps a job's start-up (about 1.5 minutes once it has a GPU, Dec 2026) from outweighing its generation: 10 Qwen images take 1-2.5 minutes. So 200 queued images become four batches of 50 and finish in a quarter of the time, 40 images four batches of 10, and 24 images in tasks of 4 three batches of 8 (a task is never split, so a batch can fall just under the minimum).
 - **Claiming:** in one transaction, the batcher sets the chosen tasks to `running`, records their `batch_id`, and inserts the batch row. Then it uploads and submits (section 6).
 
 **Durability:** after a restart, the gateway reloads queued tasks and resumes polling in-flight batches from the `batches` table. Nothing is held only in memory.
@@ -242,7 +243,7 @@ The job writes `out/<batch_id>/<taskid>/v<version>/<prefix>_<n>.webp`. After eac
 
 ### 6.3 Poller (heartbeat)
 
-The poller runs every 30 seconds while a batch is in flight, as one short SSH command:
+The poller runs every 30 seconds and checks each in-flight batch, as one short SSH command per batch:
 
 ```
 sacct -n -X -P -u <user> -S now-7days --name=<batch_id> -o JobID,State ; tail progress.jsonl
@@ -257,6 +258,8 @@ sacct -n -X -P -u <user> -S now-7days --name=<batch_id> -o JobID,State ; tail pr
 | `COMPLETED` | pulls the remaining images; any task missing from progress is requeued |
 | `FAILED` / `TIMEOUT` / `NODE_FAIL` / `CANCELLED` | unfinished tasks are requeued |
 
+With a job slot free, the poll also reads the warm jobs' announcements (6.5), so a job that finished its batch while others still run is seen and gets the next batch.
+
 **Requeueing and attempts.** Attempts count failures of *generation*, not of waiting:
 - **Queue wait (`PENDING`):** never counts, and has no time limit.
 - **Cluster unreachable, or `sbatch` errors:** never count.
@@ -270,7 +273,7 @@ sacct -n -X -P -u <user> -S now-7days --name=<batch_id> -o JobID,State ; tail pr
 Start-up (container, packages, loading SDXL) costs from under a minute to several minutes per job, plus the Slurm queue wait. So a job does not exit when its batch is done: it stays warm for `idle_s` (300 s) in case another batch comes.
 
 - **The worker** writes `out/<batch>/finished`, then announces itself in `workers/<job_id>.json` (`idle_until`, `job_end`) and checks `inbox/<job_id>` every 2 s. It stops waiting early when less than 10 minutes remain before its Slurm time limit, and removes the announcement when it exits.
-- **The batcher**, with a batch ready, reads the announcements and picks a RUNNING worker that is still warm for at least 15 s and has at least the engine's time per image (15 or 40 s) plus 10 minutes left before its time limit. It uploads `batch.json` and writes the batch ID into `inbox/<job_id>` (written as a temp file, then renamed). Otherwise it uses `sbatch`.
+- **The batcher**, with a batch ready, reads the announcements and picks a RUNNING worker that is still warm for at least 15 s and has at least the engine's time per image (15 or 40 s) plus 10 minutes left before its time limit, and that holds no other in-flight batch: a hand-off not yet claimed must not be overwritten by a second one. It uploads `batch.json` and writes the batch ID into `inbox/<job_id>` (written as a temp file, then renamed). Otherwise it uses `sbatch`.
 - **Claiming:** the worker renames `inbox/<job_id>`, an atomic step, then writes `out/<batch>/claimed` and runs the batch with the model already loaded. The poller tracks the batch by the worker's job ID.
 - **No claim:** after `handoff_timeout_s` (90 s), or as soon as the worker's job ends, the poller deletes the inbox file and sends the batch through `sbatch`. If the file is gone because the worker claimed it at that moment, the next poll sees `claimed`. If the hand-off never arrived (the inbox write failed), the batch goes to `sbatch` after twice the timeout. None of this counts as an attempt.
 - **Limits:** 5 minutes is well under IdleBot's 15-minute warning. A warm job holds a GPU and is charged to the account's fair share while it waits; `idle_s = 0` turns it off.
@@ -362,7 +365,7 @@ One file, `config.toml`, so the same code runs on a laptop and on the server:
 [cluster]   user = "ye.te"   login_host = "login.explorer.northeastern.edu"
             xfer_host = "xfer.discovery.neu.edu"   ssh_key = "~/.ssh/ye.te-20261106T222717Z"   remote_dir = "~/neu_service"
             env = "dev"   # "prod" on the server; picks ~/neu_service/<env>/ and the neu-<env>- prefix
-[queue]     max_batch_images = 200   max_wait_s = 60   max_attempts = 3
+[queue]     max_batch_images = 200   max_jobs = 4   split_min_images = 10   max_wait_s = 60   max_attempts = 3
             idle_s = 300   handoff_timeout_s = 90   job_minutes = 90
 [poll]      interval_s = 30   unreachable_after_s = 300
 [limits]    max_tasks_per_request = 100   max_ids_per_status = 100   min_disk_free_gb = 10
